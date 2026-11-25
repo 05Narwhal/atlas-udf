@@ -30,7 +30,7 @@ this one and is not part of the stable API.
 
 ```toml
 [dependencies]
-atlas-udf = "0.1"
+atlas-udf = "26.0.1-a"
 ```
 
 Minimum supported Rust version: 1.88.
