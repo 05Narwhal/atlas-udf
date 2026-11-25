@@ -6,6 +6,7 @@ rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Read UDF (ECMA-167, OSTA UDF 1.02 to 2.60) discs and images: metadata partitions, extended entries, sparse files."
 repository = "https://github.com/05Narwhal/atlas-udf"
+homepage = "https://julianloy.com"
 readme = "README.md"
 keywords = ["udf", "dvd", "bluray", "filesystem", "parser"]
 categories = ["filesystem", "parser-implementations"]
