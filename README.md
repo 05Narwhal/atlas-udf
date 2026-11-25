@@ -1,6 +1,6 @@
 # atlas-udf
 
-<!-- badges -->[![crates.io](https://img.shields.io/crates/v/atlas-udf.svg)](https://crates.io/crates/atlas-udf) [![docs.rs](https://img.shields.io/docsrs/atlas-udf)](https://docs.rs/atlas-udf) [![CI](https://github.com/05Narwhal/atlas-udf/actions/workflows/ci.yml/badge.svg)](https://github.com/05Narwhal/atlas-udf/actions/workflows/ci.yml) ![License](https://img.shields.io/crates/l/atlas-udf.svg)
+[![crates.io](https://img.shields.io/crates/v/atlas-udf.svg)](https://crates.io/crates/atlas-udf) [![docs.rs](https://img.shields.io/docsrs/atlas-udf)](https://docs.rs/atlas-udf) [![CI](https://github.com/05Narwhal/atlas-udf/actions/workflows/ci.yml/badge.svg)](https://github.com/05Narwhal/atlas-udf/actions/workflows/ci.yml) ![License](https://img.shields.io/crates/l/atlas-udf.svg)
 
 A read-only UDF (ECMA-167, OSTA UDF 1.02 to 2.60) reader for DVD, Blu-ray and disc images. It implements `atlas_fs_core::fs::FileSystem`, so a mounted volume lists folders, looks up names, reads
 file content and reports its allocation through the same trait as the other `atlas-*` readers.
