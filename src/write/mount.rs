@@ -189,7 +189,7 @@ impl Lvid {
 /// The current time as a UDF timestamp (UTC). The inputs are the clock's, not a
 /// disk's.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn timestamp_now() -> [u8; 12] {
+pub(super) fn timestamp_now() -> [u8; 12] {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -222,21 +222,23 @@ pub(super) struct State {
     pub(super) maps: Vec<SpaceBitmap>,
     pub(super) lvid: Lvid,
     /// Set while the volume is marked open on the medium by this session.
-    opened: bool,
+    pub(super) opened: bool,
     /// The tree has been scanned and vetted this session: the counts are the
     /// scan's, kept up to date by every operation.
-    scanned: bool,
-    files: u32,
-    folders: u32,
-    unique: u64,
+    pub(super) scanned: bool,
+    pub(super) files: u32,
+    pub(super) folders: u32,
+    pub(super) unique: u64,
     /// A failed write: nothing more is written.
-    poisoned: bool,
+    pub(super) poisoned: bool,
+    /// The folder that holds each named entry.
+    pub(super) parents: std::collections::HashMap<Loc, Loc>,
 }
 
 /// A UDF volume mounted writable.
 pub struct UdfWrite {
     pub(super) fs: Udf,
-    target: Arc<dyn BlockTarget>,
+    pub(super) target: Arc<dyn BlockTarget>,
     /// Blocks the volume's own structures hold, as the scan wants them.
     fixed: Vec<(u16, u32, u64)>,
     state: Mutex<State>,
@@ -474,6 +476,7 @@ fn mount_unreplayed(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
         opened: false,
         scanned: false,
         poisoned: false,
+        parents: std::collections::HashMap::new(),
     };
     Ok(UdfWrite {
         fs,
@@ -659,6 +662,7 @@ impl UdfWrite {
             state.files = vetted.scan.files;
             state.folders = vetted.scan.folders;
             state.unique = state.unique.max(vetted.scan.max_unique.saturating_add(1));
+            state.parents = vetted.scan.parents;
             state.scanned = true;
         }
         state.poisoned = true;
@@ -767,46 +771,42 @@ impl FileSystem for UdfWrite {
     }
 }
 
-fn not_yet() -> Error {
-    Error::unsupported("UDF writing is not finished yet")
-}
-
 impl FileSystemWrite for UdfWrite {
     fn write_support(&self, _node: NodeId) -> WriteSupport {
-        WriteSupport::none("UDF writing is not finished yet")
+        WriteSupport::all()
     }
-    fn create_dir(&self, _: NodeId, _: &str, _: &NewTimes) -> Result<NodeId> {
-        Err(not_yet())
+    fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
+        self.do_create_dir(parent, name, times)
     }
     fn create_file(
         &self,
-        _: NodeId,
-        _: &str,
-        _: &mut dyn std::io::Read,
-        _: u64,
-        _: &NewTimes,
-        _: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
     ) -> Result<NodeId> {
-        Err(not_yet())
+        self.do_create_file(parent, name, data, len, times, progress)
     }
     fn overwrite(
         &self,
-        _: NodeId,
-        _: &mut dyn std::io::Read,
-        _: u64,
-        _: &NewTimes,
-        _: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
+        node: NodeId,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        _times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
     ) -> Result<()> {
-        Err(not_yet())
+        self.do_overwrite(node, data, len, progress)
     }
     fn rename(&self, _: NodeId, _: NodeId, _: &str) -> Result<()> {
-        Err(not_yet())
+        Err(Error::unsupported("renaming on UDF is not finished yet"))
     }
-    fn remove(&self, _: NodeId) -> Result<()> {
-        Err(not_yet())
+    fn remove(&self, node: NodeId) -> Result<()> {
+        self.do_remove(node)
     }
-    fn check_name(&self, _: NodeId, _: &str) -> Result<()> {
-        Err(not_yet())
+    fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.do_check_name(parent, name)
     }
 
     fn check(&self) -> Result<CheckReport> {

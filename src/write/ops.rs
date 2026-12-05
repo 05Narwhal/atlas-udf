@@ -1,0 +1,1188 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The operations: allocation, entries, name records, folders growing, and
+//! create, overwrite and remove.
+//!
+//! Every descriptor that is edited in place lies inside **one target sector**
+//! (an entry whose CRC span would be longer is refused), so a cut leaves it
+//! whole or untouched. A name record is written past the folder's information
+//! length first and becomes visible only when the folder's entry is rewritten
+//! with the new length; so the order of an operation is: blocks marked used
+//! and flushed, content written, the new entry written, the folder's entry
+//! rewritten (the commit), then anything freed.
+
+use std::io::Read;
+use std::ops::ControlFlow;
+
+use atlas_fs_core::error::{Error, IoContext, Result};
+use atlas_fs_core::fs::{FileSystem, NewTimes, NodeId, NodeKind};
+
+use super::mount::{State, UdfWrite, timestamp_now};
+use super::scan::extents;
+use super::tag;
+use crate::{AdForm, Entry, Loc, TAG_FE, TAG_FID, le16, le32, verify_tag};
+
+/// The largest run one allocation descriptor holds, in bytes, less one block.
+const MAX_EXTENT: u64 = (1 << 30) - 4096;
+/// Bytes copied per step.
+const CHUNK: usize = 1 << 20;
+/// The longest name stored, in bytes of its CS0 form.
+const MAX_NAME: usize = 255;
+
+fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
+    if let Some(dest) = buf.get_mut(at..at.saturating_add(bytes.len())) {
+        dest.copy_from_slice(bytes);
+    }
+}
+
+/// A live name record: (offset, length, flags, target).
+type Record = (usize, usize, u8, Loc);
+
+/// A run of blocks of a partition.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Run {
+    pub part: u16,
+    pub block: u32,
+    pub blocks: u32,
+}
+
+/// A change to a file entry, applied in one write.
+#[derive(Default)]
+pub(super) struct Edit {
+    /// New form and allocation descriptor area (or embedded data).
+    pub content: Option<(AdForm, Vec<u8>)>,
+    pub size: Option<u64>,
+    pub lbr: Option<u64>,
+    pub links: Option<u16>,
+}
+
+impl UdfWrite {
+    fn tss(&self) -> usize {
+        usize::try_from(self.target.sector_size())
+            .unwrap_or(512)
+            .max(512)
+    }
+
+    fn bs(&self) -> u64 {
+        self.fs.inner.bs
+    }
+
+    /// (the partition file content goes to, the partition entries and folders
+    /// go to): a metadata partition holds the second when the volume has one.
+    fn homes(&self, state: &State) -> Result<(u16, u16)> {
+        let mut data = None;
+        let mut home = None;
+        for m in &state.maps {
+            if self.fs.inner.is_metadata(m.part) {
+                home = Some(m.part);
+            } else if data.is_none() {
+                data = Some(m.part);
+            }
+        }
+        let data = data.ok_or_else(|| Error::unsupported("a volume without a data partition"))?;
+        Ok((data, home.unwrap_or(data)))
+    }
+
+    fn map_of(state: &mut State, part: u16) -> Result<&mut super::bitmap::SpaceBitmap> {
+        state
+            .maps
+            .iter_mut()
+            .find(|m| m.part == part)
+            .ok_or_else(|| Error::unsupported("a partition without a space bitmap"))
+    }
+
+    /// Takes up to `want` free blocks as one run, at or after `goal`.
+    fn alloc_run(&self, state: &mut State, part: u16, want: u32, goal: u32) -> Result<Run> {
+        let map = Self::map_of(state, part)?;
+        let found = map
+            .find(goal, want, true)
+            .or_else(|| map.find(0, want, true));
+        let Some((start, len)) = found else {
+            return Err(Error::NoSpace {
+                needed: u64::from(want),
+                free: 0,
+                what: "volume full",
+            });
+        };
+        let len = len.min(want);
+        for b in start..start.saturating_add(len) {
+            map.set(b, false);
+        }
+        Ok(Run {
+            part,
+            block: start,
+            blocks: len,
+        })
+    }
+
+    /// Takes one block from the far end of the partition.
+    fn alloc_entry(&self, state: &mut State, part: u16) -> Result<Run> {
+        let map = Self::map_of(state, part)?;
+        let Some(block) = map.last_free() else {
+            return Err(Error::NoSpace {
+                needed: 1,
+                free: 0,
+                what: "volume full",
+            });
+        };
+        map.set(block, false);
+        Ok(Run {
+            part,
+            block,
+            blocks: 1,
+        })
+    }
+
+    /// Takes `blocks` blocks as at most `max_runs` runs, merging what is next
+    /// to each other. On failure everything taken is given back.
+    fn alloc_runs(
+        &self,
+        state: &mut State,
+        part: u16,
+        blocks: u64,
+        max_runs: usize,
+        goal: u32,
+    ) -> Result<Vec<Run>> {
+        let cap = u32::try_from(MAX_EXTENT.checked_div(self.bs()).unwrap_or(1))
+            .unwrap_or(1)
+            .max(1);
+        let mut left = blocks;
+        let mut runs: Vec<Run> = Vec::new();
+        let mut at = goal;
+        while left > 0 {
+            let want = u32::try_from(left.min(u64::from(cap))).unwrap_or(cap);
+            match self.alloc_run(state, part, want, at) {
+                Ok(run) => {
+                    left = left.saturating_sub(u64::from(run.blocks));
+                    at = run.block.saturating_add(run.blocks);
+                    runs.push(run);
+                    if runs.len() > max_runs {
+                        self.give_back(state, &runs);
+                        return Err(Error::NoSpace {
+                            needed: blocks,
+                            free: 0,
+                            what: "too fragmented",
+                        });
+                    }
+                }
+                Err(e) => {
+                    self.give_back(state, &runs);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(runs)
+    }
+
+    /// Marks runs free again (not flushed).
+    fn give_back(&self, state: &mut State, runs: &[Run]) {
+        for run in runs {
+            if let Ok(map) = Self::map_of(state, run.part) {
+                for b in run.block..run.block.saturating_add(run.blocks) {
+                    map.set(b, true);
+                }
+            }
+        }
+    }
+
+    /// Flushes every bitmap and the target: what a new reference needs first.
+    fn flush_space(&self, state: &mut State) -> Result<()> {
+        for m in &mut state.maps {
+            m.flush(&*self.target)?;
+        }
+        self.target.flush()
+    }
+
+    /// Writes `data` at `block` of `part` (any length, in the pieces the
+    /// partition lies in).
+    fn write_at_loc(&self, part: u16, block: u32, data: &[u8]) -> Result<()> {
+        let mut done = 0usize;
+        for (disk, len) in self.fs.inner.resolve(part, block, data.len() as u64)? {
+            let len = usize::try_from(len).unwrap_or(0);
+            let end = done.saturating_add(len).min(data.len());
+            if let Some(chunk) = data.get(done..end) {
+                self.target.write_at(disk, chunk)?;
+            }
+            done = end;
+        }
+        Ok(())
+    }
+
+    /// The file entry at `loc` as a new version of itself: the edits applied,
+    /// resealed, written in one sector. Refuses an entry whose CRC span would
+    /// not lie in one sector.
+    pub(super) fn rewrite_entry(&self, loc: Loc, edit: &Edit) -> Result<()> {
+        let inner = &self.fs.inner;
+        let bs = usize::try_from(self.bs()).unwrap_or(2048);
+        let mut buf = inner.read_at_loc(loc, self.bs())?;
+        let (header, ea_at, unique_at) = match verify_tag(&buf, Some(loc.block)) {
+            Some(TAG_FE) => (176usize, 168usize, 160usize),
+            Some(crate::TAG_EFE) => (216, 208, 200),
+            _ => return Err(Error::unsupported("a damaged file entry")),
+        };
+        let _ = unique_at;
+        let ea_len = usize::try_from(le32(&buf, ea_at).unwrap_or(0)).unwrap_or(usize::MAX);
+        let old_l_ad =
+            usize::try_from(le32(&buf, ea_at.saturating_add(4)).unwrap_or(0)).unwrap_or(0);
+        let area_at = header.saturating_add(ea_len);
+        let tail: Vec<u8> = match &edit.content {
+            Some((_, area)) => area.clone(),
+            None => buf
+                .get(area_at..area_at.saturating_add(old_l_ad))
+                .unwrap_or(&[])
+                .to_vec(),
+        };
+        let used = area_at.saturating_add(tail.len());
+        if used > self.tss().min(bs) {
+            return Err(Error::unsupported(
+                "an entry whose descriptor spans more than one sector",
+            ));
+        }
+        if let Some((form, _)) = &edit.content {
+            let flags = le16(&buf, 34).unwrap_or(0) & !7;
+            let code: u16 = match form {
+                AdForm::Short => 0,
+                AdForm::Long => 1,
+                AdForm::Embedded => 3,
+            };
+            put(&mut buf, 34, &(flags | code).to_le_bytes());
+        }
+        if let Some(clear) = buf.get_mut(area_at..bs) {
+            clear.fill(0);
+        }
+        put(&mut buf, area_at, &tail);
+        put(
+            &mut buf,
+            ea_at.saturating_add(4),
+            &u32::try_from(tail.len()).unwrap_or(0).to_le_bytes(),
+        );
+        if let Some(size) = edit.size {
+            put(&mut buf, 56, &size.to_le_bytes());
+        }
+        if let Some(lbr) = edit.lbr {
+            put(&mut buf, 64, &lbr.to_le_bytes());
+        }
+        if let Some(links) = edit.links {
+            put(&mut buf, 48, &links.to_le_bytes());
+        }
+        // The modification time moves with the change.
+        let now = timestamp_now();
+        put(&mut buf, if header == 176 { 84 } else { 92 }, &now);
+        if let Some(desc) = buf.get_mut(..used) {
+            tag::seal(desc, loc.block);
+        }
+        let sector = self.tss().min(bs);
+        let first = buf.get(..sector).unwrap_or(&buf);
+        let pieces = inner.resolve(loc.part, loc.block, sector as u64)?;
+        let Some(&(disk, _)) = pieces.first() else {
+            return Ok(());
+        };
+        self.target.write_at(disk, first)
+    }
+
+    /// A new file entry (an FE) at `loc`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_entry(
+        &self,
+        template: &[u8],
+        loc: Loc,
+        file_type: u8,
+        links: u16,
+        size: u64,
+        lbr: u64,
+        unique: u64,
+        form: AdForm,
+        area: &[u8],
+    ) -> Result<Vec<u8>> {
+        let bs = usize::try_from(self.bs()).unwrap_or(2048);
+        let used = 176usize.saturating_add(area.len());
+        if used > self.tss().min(bs) {
+            return Err(Error::unsupported(
+                "an entry whose descriptor spans more than one sector",
+            ));
+        }
+        let mut buf = vec![0u8; bs];
+        tag::begin(&mut buf, TAG_FE, le16(template, 2).unwrap_or(2));
+        put(&mut buf, 6, template.get(6..8).unwrap_or(&[0, 0]));
+        put(&mut buf, 20, &4u16.to_le_bytes()); // strategy 4
+        put(&mut buf, 24, &1u16.to_le_bytes()); // one entry
+        put(&mut buf, 27, &[file_type]);
+        let code: u16 = match form {
+            AdForm::Short => 0,
+            AdForm::Long => 1,
+            AdForm::Embedded => 3,
+        };
+        put(&mut buf, 34, &code.to_le_bytes());
+        put(&mut buf, 36, &u32::MAX.to_le_bytes()); // uid
+        put(&mut buf, 40, &u32::MAX.to_le_bytes()); // gid
+        let perm: u32 = if file_type == 4 { 0x14A5 } else { 0x1425 };
+        put(&mut buf, 44, &perm.to_le_bytes());
+        put(&mut buf, 48, &links.to_le_bytes());
+        put(&mut buf, 56, &size.to_le_bytes());
+        put(&mut buf, 64, &lbr.to_le_bytes());
+        let now = timestamp_now();
+        for at in [72usize, 84, 96] {
+            put(&mut buf, at, &now);
+        }
+        put(&mut buf, 108, &1u32.to_le_bytes()); // checkpoint
+        put(&mut buf, 128, &[0]);
+        put(&mut buf, 129, b"*Disk Atlas");
+        put(&mut buf, 160, &unique.to_le_bytes());
+        put(
+            &mut buf,
+            172,
+            &u32::try_from(area.len()).unwrap_or(0).to_le_bytes(),
+        );
+        put(&mut buf, 176, area);
+        if let Some(desc) = buf.get_mut(..used) {
+            tag::seal(desc, loc.block);
+        }
+        Ok(buf)
+    }
+
+    /// The root entry's bytes: the template for tag version and serial.
+    fn template(&self) -> Result<Vec<u8>> {
+        self.fs.inner.read_at_loc(self.fs.root, self.bs())
+    }
+
+    /// Encodes allocation descriptors for `runs` as seen from an entry in
+    /// `entry_part`: short when the content lies in the same partition, long
+    /// otherwise.
+    fn encode_ads(&self, entry_part: u16, runs: &[Run], size: u64) -> (AdForm, Vec<u8>) {
+        let bs = self.bs();
+        let long = runs.iter().any(|r| r.part != entry_part);
+        let form = if long { AdForm::Long } else { AdForm::Short };
+        let mut left = size;
+        let mut out = Vec::new();
+        for run in runs {
+            let bytes = u64::from(run.blocks).saturating_mul(bs);
+            // The last extent records the bytes in use, not the whole block.
+            let len = if left >= bytes { bytes } else { left.max(1) };
+            left = left.saturating_sub(bytes);
+            out.extend_from_slice(&u32::try_from(len).unwrap_or(0).to_le_bytes());
+            out.extend_from_slice(&run.block.to_le_bytes());
+            if long {
+                out.extend_from_slice(&run.part.to_le_bytes());
+                out.extend_from_slice(&[0u8; 6]);
+            }
+        }
+        (form, out)
+    }
+
+    /// The most allocation descriptors an entry holds in one sector.
+    fn max_ads(&self, long: bool) -> usize {
+        let room = self.tss().min(usize::try_from(self.bs()).unwrap_or(512));
+        room.saturating_sub(176)
+            .checked_div(if long { 16 } else { 8 })
+            .unwrap_or(0)
+    }
+
+    /// Copies `len` bytes from `data` into `runs`, in chunks.
+    fn stream_into(
+        &self,
+        runs: &[Run],
+        data: &mut dyn Read,
+        len: u64,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let bs = self.bs();
+        let mut done = 0u64;
+        let mut buf = vec![0u8; CHUNK];
+        for run in runs {
+            let mut at = 0u64;
+            let total = u64::from(run.blocks).saturating_mul(bs);
+            while at < total && done < len {
+                let step = total
+                    .saturating_sub(at)
+                    .min(len.saturating_sub(done))
+                    .min(CHUNK as u64);
+                let n = usize::try_from(step).unwrap_or(CHUNK);
+                let chunk = buf
+                    .get_mut(..n)
+                    .ok_or_else(|| Error::unsupported("a copy chunk"))?;
+                data.read_exact(chunk).map_err(|e| {
+                    Error::io(
+                        IoContext::Read {
+                            offset: done,
+                            len: step,
+                        },
+                        e,
+                    )
+                })?;
+                // Whole blocks: the tail of the last one is zeros.
+                let padded = usize::try_from(step.div_ceil(bs).saturating_mul(bs)).unwrap_or(n);
+                if let Some(pad) = buf.get_mut(n..padded) {
+                    pad.fill(0);
+                }
+                let block = run
+                    .block
+                    .saturating_add(u32::try_from(at.checked_div(bs).unwrap_or(0)).unwrap_or(0));
+                if let Some(out) = buf.get(..padded) {
+                    self.write_at_loc(run.part, block, out)?;
+                }
+                at = at.saturating_add(step.div_ceil(bs).saturating_mul(bs));
+                done = done.saturating_add(step);
+                if progress(done).is_break() {
+                    return Err(Error::Cancelled);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The name as stored: compression 8 (one byte a character) when every
+    /// character fits, else 16 (UTF-16 big endian).
+    fn cs0(name: &str) -> Vec<u8> {
+        if name.chars().all(|c| u32::from(c) <= 0xFF) {
+            let mut out = vec![8u8];
+            out.extend(
+                name.chars()
+                    .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')),
+            );
+            out
+        } else {
+            let mut out = vec![16u8];
+            for unit in name.encode_utf16() {
+                out.extend_from_slice(&unit.to_be_bytes());
+            }
+            out
+        }
+    }
+
+    fn valid_name(name: &str) -> Result<()> {
+        let bad = |reason: &'static str| Error::InvalidName {
+            reason: reason.into(),
+        };
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(bad("an empty or reserved name"));
+        }
+        if name
+            .chars()
+            .any(|c| c == '/' || c == '\0' || c.is_control())
+        {
+            return Err(bad("a name with a slash or a control character"));
+        }
+        if Self::cs0(name).len() > MAX_NAME {
+            return Err(bad("a name longer than 255 bytes"));
+        }
+        Ok(())
+    }
+
+    /// A name record, tag location not yet set (`seal_fid`).
+    fn build_fid(
+        &self,
+        template: &[u8],
+        name: &[u8],
+        flags: u8,
+        target: Loc,
+        unique_low: u32,
+        len_iu: usize,
+    ) -> Vec<u8> {
+        let l_fi = if name.is_empty() { 0 } else { name.len() };
+        let total = 38usize
+            .saturating_add(len_iu)
+            .saturating_add(l_fi)
+            .saturating_add(3)
+            & !3;
+        let mut buf = vec![0u8; total];
+        tag::begin(&mut buf, TAG_FID, le16(template, 2).unwrap_or(2));
+        put(&mut buf, 6, template.get(6..8).unwrap_or(&[0, 0]));
+        put(&mut buf, 16, &1u16.to_le_bytes());
+        put(&mut buf, 18, &[flags]);
+        put(&mut buf, 19, &[u8::try_from(l_fi).unwrap_or(0)]);
+        if flags & 0x04 == 0 {
+            put(
+                &mut buf,
+                20,
+                &u32::try_from(self.bs()).unwrap_or(2048).to_le_bytes(),
+            );
+            put(&mut buf, 24, &target.block.to_le_bytes());
+            put(&mut buf, 28, &target.part.to_le_bytes());
+            put(&mut buf, 32, &unique_low.to_le_bytes());
+        }
+        put(
+            &mut buf,
+            36,
+            &u16::try_from(len_iu).unwrap_or(0).to_le_bytes(),
+        );
+        put(&mut buf, 38usize.saturating_add(len_iu), name);
+        buf
+    }
+
+    /// Seals every name record of `data` for a folder whose bytes start at
+    /// block `first` of its partition (`per_block` bytes a block).
+    fn seal_fids(data: &mut [u8], first: u32, per_block: usize) {
+        let mut pos = 0usize;
+        while pos.saturating_add(38) <= data.len() {
+            let l_fi = usize::from(data.get(pos.saturating_add(19)).copied().unwrap_or(0));
+            let l_iu = usize::from(le16(data, pos.saturating_add(36)).unwrap_or(0));
+            let total = 38usize
+                .saturating_add(l_iu)
+                .saturating_add(l_fi)
+                .saturating_add(3)
+                & !3;
+            let block = first.saturating_add(
+                u32::try_from(pos.checked_div(per_block).unwrap_or(0)).unwrap_or(0),
+            );
+            if let Some(rec) = data.get_mut(pos..pos.saturating_add(total)) {
+                tag::seal(rec, block);
+            } else {
+                break;
+            }
+            pos = pos.saturating_add(total);
+        }
+    }
+
+    /// The bytes of a folder and where its records start: every live record's
+    /// offset, length and target.
+    fn folder_records(&self, entry: &Entry) -> Result<(Vec<u8>, Vec<Record>)> {
+        let src = self.fs.inner.content(entry)?;
+        let mut data =
+            vec![0u8; usize::try_from(src.len()).map_err(|_| Error::unsupported("a folder"))?];
+        src.read_at(0, &mut data)?;
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos.saturating_add(38) <= data.len() {
+            let l_fi = usize::from(data.get(pos.saturating_add(19)).copied().unwrap_or(0));
+            let l_iu = usize::from(le16(&data, pos.saturating_add(36)).unwrap_or(0));
+            let total = 38usize
+                .saturating_add(l_iu)
+                .saturating_add(l_fi)
+                .saturating_add(3)
+                & !3;
+            let flags = data.get(pos.saturating_add(18)).copied().unwrap_or(0);
+            if flags & 0x04 == 0
+                && let Some(target) = Loc::long(&data, pos.saturating_add(20))
+            {
+                out.push((pos, total, flags, target));
+            }
+            pos = pos.saturating_add(total);
+        }
+        Ok((data, out))
+    }
+
+    /// Appends `fid` (unsealed) to the folder at `folder` and rewrites its
+    /// entry with `links` (the commit of the name). New blocks the folder
+    /// needs are taken here and flushed before the entry is rewritten.
+    fn append_fid(
+        &self,
+        state: &mut State,
+        folder: Loc,
+        mut fid: Vec<u8>,
+        links: u16,
+    ) -> Result<()> {
+        let inner = &self.fs.inner;
+        let bs = usize::try_from(self.bs()).unwrap_or(2048);
+        let sec = self.tss().min(bs);
+        let entry = inner.entry(folder)?;
+        let (_, home) = self.homes(state)?;
+        if entry.form == AdForm::Embedded {
+            // Embedded: the records lie in the entry, location = the entry.
+            let mut data = entry.area.clone();
+            data.truncate(usize::try_from(entry.size).unwrap_or(0));
+            tag::seal(&mut fid, folder.block);
+            data.extend_from_slice(&fid);
+            let header = if entry.extended { 216usize } else { 176 };
+            let used = header
+                .saturating_add(usize::try_from(entry.ea_len).unwrap_or(0))
+                .saturating_add(data.len());
+            if used <= sec {
+                let size = data.len() as u64;
+                return self.rewrite_entry(
+                    folder,
+                    &Edit {
+                        content: Some((AdForm::Embedded, data)),
+                        size: Some(size),
+                        links: Some(links),
+                        ..Edit::default()
+                    },
+                );
+            }
+            // Grows past the entry: move the records into a block of their own.
+            let blocks = (data.len() as u64).div_ceil(self.bs());
+            let runs = self.alloc_runs(state, home, blocks, 1, 0)?;
+            let run = *runs.first().ok_or_else(|| Error::unsupported("no run"))?;
+            // The records are re-sealed for the block that now holds them.
+            let mut moved = entry.area.clone();
+            moved.truncate(usize::try_from(entry.size).unwrap_or(0));
+            moved.extend_from_slice(&fid);
+            Self::seal_fids(&mut moved, run.block, bs);
+            let size = moved.len() as u64;
+            moved.resize(
+                usize::try_from(blocks.saturating_mul(self.bs())).unwrap_or(0),
+                0,
+            );
+            self.write_at_loc(run.part, run.block, &moved)?;
+            self.flush_space(state)?;
+            let (form, ads) = self.encode_ads(folder.part, &runs, size);
+            return self.rewrite_entry(
+                folder,
+                &Edit {
+                    content: Some((form, ads)),
+                    size: Some(size),
+                    lbr: Some(blocks),
+                    links: Some(links),
+                },
+            );
+        }
+        let (list, aeds) = extents(inner, &entry)?;
+        if !aeds.is_empty() {
+            return Err(Error::unsupported("a folder with continuation extents"));
+        }
+        let mut runs: Vec<Run> = list
+            .iter()
+            .map(|&(part, block, len)| Run {
+                part,
+                block,
+                blocks: u32::try_from(len.div_ceil(self.bs())).unwrap_or(0),
+            })
+            .collect();
+        let allocated: u64 = runs
+            .iter()
+            .map(|r| u64::from(r.blocks).saturating_mul(self.bs()))
+            .sum();
+        // Where the record goes: keep every record inside one sector, padding
+        // with a deleted record when it would cross a boundary.
+        let mut pos = usize::try_from(entry.size).unwrap_or(usize::MAX);
+        let mut staged: Vec<u8> = Vec::new();
+        let in_sec = pos.checked_rem(sec).unwrap_or(0);
+        if in_sec.saturating_add(fid.len()) > sec {
+            let gap = sec.saturating_sub(in_sec);
+            let pad_len = if gap >= 40 {
+                gap
+            } else {
+                gap.saturating_add(sec)
+            };
+            let mut pad = self.build_fid(
+                &self.template()?,
+                &[],
+                0x04,
+                Loc { part: 0, block: 0 },
+                0,
+                pad_len.saturating_sub(38),
+            );
+            pad.truncate(pad_len);
+            staged.extend_from_slice(&pad);
+        }
+        staged.extend_from_slice(&fid);
+        let end = pos.saturating_add(staged.len());
+        let last_part = runs.last().map_or(home, |r| r.part);
+        let new_runs: Vec<Run> = if (end as u64) > allocated {
+            let need = (end as u64).saturating_sub(allocated).div_ceil(self.bs());
+            let goal = runs.last().map_or(0, |r| r.block.saturating_add(r.blocks));
+            let long = runs.iter().any(|r| r.part != folder.part) || last_part != folder.part;
+            let room = self.max_ads(long).saturating_sub(runs.len());
+            // Grow by what the folder already holds (up to 64 blocks) so the
+            // extents stay few; fall back to what is needed when space is short.
+            let held: u64 = runs.iter().map(|r| u64::from(r.blocks)).sum();
+            let grow = need.max(held.min(64));
+            let got = self
+                .alloc_runs(state, last_part, grow, room.max(1), goal)
+                .or_else(|_| self.alloc_runs(state, last_part, need, room.max(1), goal))?;
+            // The first new run joins the last extent when it is next to it.
+            let mut out = Vec::new();
+            for run in got {
+                match runs.last_mut() {
+                    Some(last)
+                        if last.part == run.part
+                            && last.block.saturating_add(last.blocks) == run.block
+                            && u64::from(last.blocks).saturating_add(u64::from(run.blocks))
+                                <= MAX_EXTENT.checked_div(self.bs()).unwrap_or(1) =>
+                    {
+                        last.blocks = last.blocks.saturating_add(run.blocks);
+                    }
+                    _ => runs.push(run),
+                }
+                out.push(run);
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        if runs.len() > self.max_ads(runs.iter().any(|r| r.part != folder.part)) {
+            self.give_back(state, &new_runs);
+            return Err(Error::NoSpace {
+                needed: runs.len() as u64,
+                free: 0,
+                what: "too fragmented",
+            });
+        }
+        // Tag location: the block that holds the record's first byte.
+        let place = |off: usize| -> Option<(Run, u32, usize)> {
+            let mut base = 0usize;
+            for run in &runs {
+                let len =
+                    usize::try_from(u64::from(run.blocks).saturating_mul(self.bs())).unwrap_or(0);
+                if off < base.saturating_add(len) {
+                    let within = off.saturating_sub(base);
+                    let block = run.block.saturating_add(
+                        u32::try_from(within.checked_div(bs).unwrap_or(0)).unwrap_or(0),
+                    );
+                    return Some((*run, block, within));
+                }
+                base = base.saturating_add(len);
+            }
+            None
+        };
+        let mut off = pos;
+        let mut at = 0usize;
+        let mut written = Vec::new();
+        while at < staged.len() {
+            let rec_len = {
+                let l_fi = usize::from(staged.get(at.saturating_add(19)).copied().unwrap_or(0));
+                let l_iu = usize::from(le16(&staged, at.saturating_add(36)).unwrap_or(0));
+                38usize
+                    .saturating_add(l_iu)
+                    .saturating_add(l_fi)
+                    .saturating_add(3)
+                    & !3
+            };
+            let (_, block, _) =
+                place(off).ok_or_else(|| Error::unsupported("a folder past its extents"))?;
+            if let Some(rec) = staged.get_mut(at..at.saturating_add(rec_len)) {
+                tag::seal(rec, block);
+            }
+            written.push((off, at, rec_len));
+            off = off.saturating_add(rec_len);
+            at = at.saturating_add(rec_len);
+        }
+        // Write the records into the extents, run by run.
+        let mut rest = staged.as_slice();
+        while !rest.is_empty() {
+            let (run, block, within) =
+                place(pos).ok_or_else(|| Error::unsupported("a folder past its extents"))?;
+            let run_end =
+                usize::try_from(u64::from(run.blocks).saturating_mul(self.bs())).unwrap_or(0);
+            let in_block = within.checked_rem(bs).unwrap_or(0);
+            let take = rest.len().min(run_end.saturating_sub(within));
+            let (head, tail) = rest.split_at(take);
+            let mut piece_pos = block;
+            let _ = &mut piece_pos;
+            let mut disk_off = 0u64;
+            for (disk, _) in inner.resolve(run.part, block, 1)? {
+                disk_off = disk;
+            }
+            self.target
+                .write_at(disk_off.saturating_add(in_block as u64), head)?;
+            pos = pos.saturating_add(take);
+            rest = tail;
+        }
+        let _ = written;
+        self.flush_space(state)?;
+        let size = entry.size.saturating_add(staged.len() as u64);
+        let blocks: u64 = runs.iter().map(|r| u64::from(r.blocks)).sum();
+        let form = if runs.iter().any(|r| r.part != folder.part) {
+            AdForm::Long
+        } else {
+            AdForm::Short
+        };
+        self.rewrite_entry(
+            folder,
+            &Edit {
+                content: Some((form, ads_with_full_lengths(&runs, &form, self.bs()))),
+                size: Some(size),
+                lbr: Some(blocks),
+                links: Some(links),
+            },
+        )?;
+        Ok(())
+    }
+}
+
+/// Allocation descriptors for whole runs (a folder's extents are recorded in
+/// full blocks).
+fn ads_with_full_lengths(runs: &[Run], form: &AdForm, bs: u64) -> Vec<u8> {
+    let long = *form == AdForm::Long;
+    let mut out = Vec::new();
+    for run in runs {
+        let len = u64::from(run.blocks).saturating_mul(bs);
+        out.extend_from_slice(&u32::try_from(len).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&run.block.to_le_bytes());
+        if long {
+            out.extend_from_slice(&run.part.to_le_bytes());
+            out.extend_from_slice(&[0u8; 6]);
+        }
+    }
+    out
+}
+
+impl UdfWrite {
+    /// Whether a name exists in a folder.
+    fn exists(&self, folder: Loc, name: &str) -> Result<bool> {
+        Ok(self.fs.lookup(folder.node(), name)?.is_some())
+    }
+
+    fn folder_loc(&self, node: NodeId) -> Result<Loc> {
+        let loc =
+            Loc::from_node(node).ok_or_else(|| Error::unsupported("a node of another volume"))?;
+        let entry = self.fs.inner.entry(loc)?;
+        if entry.kind != NodeKind::Directory {
+            return Err(Error::unsupported("not a folder"));
+        }
+        Ok(loc)
+    }
+
+    pub(super) fn do_check_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        Self::valid_name(name)?;
+        let folder = self.folder_loc(parent)?;
+        if self.exists(folder, name)? {
+            return Err(Error::AlreadyExists {
+                name: name.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn do_create_dir(
+        &self,
+        parent: NodeId,
+        name: &str,
+        _times: &NewTimes,
+    ) -> Result<NodeId> {
+        self.do_check_name(parent, name)?;
+        let folder = self.folder_loc(parent)?;
+        let mut guard = self.state();
+        let state = &mut *guard;
+        self.begin(state)?;
+        let (_, home) = self.homes(state)?;
+        let template = self.template()?;
+        let run = self.alloc_entry(state, home)?;
+        let loc = Loc {
+            part: run.part,
+            block: run.block,
+        };
+        let unique = state.unique;
+        // The new folder holds one record: its parent.
+        let mut up = self.build_fid(&template, &[], 0x0A, folder, 0, 0);
+        tag::seal(&mut up, loc.block);
+        let entry = self.build_entry(
+            &template,
+            loc,
+            4,
+            1,
+            up.len() as u64,
+            0,
+            unique,
+            AdForm::Embedded,
+            &up,
+        )?;
+        self.flush_space(state)?;
+        self.write_at_loc(loc.part, loc.block, &entry)?;
+        self.target.flush()?;
+        let parent_entry = self.fs.inner.entry(folder)?;
+        let fid = self.build_fid(
+            &template,
+            &Self::cs0(name),
+            0x02,
+            loc,
+            u32::try_from(unique & 0xFFFF_FFFF).unwrap_or(0),
+            0,
+        );
+        let links = parent_entry.links.saturating_add(1);
+        let result = self.append_fid(state, folder, fid, links);
+        self.commit_counts(state, result, loc, folder, |s| {
+            s.folders = s.folders.saturating_add(1);
+        })?;
+        Ok(loc.node())
+    }
+
+    /// After the commit write of an operation: the counts, the unique ID, the
+    /// parent map; then the volume is closed. An error poisons the session.
+    fn commit_counts(
+        &self,
+        state: &mut State,
+        result: Result<()>,
+        loc: Loc,
+        parent: Loc,
+        bump: impl FnOnce(&mut State),
+    ) -> Result<()> {
+        if let Err(e) = result {
+            state.poisoned = true;
+            return Err(e);
+        }
+        bump(state);
+        state.unique = state.unique.saturating_add(1);
+        state.parents.insert(loc, parent);
+        self.finish(state)
+    }
+
+    pub(super) fn do_create_file(
+        &self,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn Read,
+        len: u64,
+        _times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<NodeId> {
+        self.do_check_name(parent, name)?;
+        let folder = self.folder_loc(parent)?;
+        let mut guard = self.state();
+        let state = &mut *guard;
+        self.begin(state)?;
+        let (data_part, home) = self.homes(state)?;
+        let template = self.template()?;
+        let bs = self.bs();
+        let embed =
+            176u64.saturating_add(len) <= self.tss().min(usize::try_from(bs).unwrap_or(512)) as u64;
+        let entry_run = self.alloc_entry(state, home)?;
+        let loc = Loc {
+            part: entry_run.part,
+            block: entry_run.block,
+        };
+        let unique = state.unique;
+        let (runs, form, area) = if embed {
+            let mut inline = vec![0u8; usize::try_from(len).unwrap_or(0)];
+            data.read_exact(&mut inline)
+                .map_err(|e| Error::io(IoContext::Read { offset: 0, len }, e))?;
+            (Vec::new(), AdForm::Embedded, inline)
+        } else {
+            let blocks = len.div_ceil(bs);
+            let long = data_part != home;
+            let runs = match self.alloc_runs(state, data_part, blocks, self.max_ads(long), 0) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.give_back(state, &[entry_run]);
+                    return Err(e);
+                }
+            };
+            let (form, area) = self.encode_ads(home, &runs, len);
+            (runs, form, area)
+        };
+        self.flush_space(state)?;
+        if !runs.is_empty()
+            && let Err(e) = self.stream_into(&runs, data, len, progress)
+        {
+            // Nothing refers to the blocks yet: give them back.
+            self.give_back(state, &runs);
+            self.give_back(state, &[entry_run]);
+            if !matches!(e, Error::Cancelled) {
+                state.poisoned = true;
+            }
+            self.flush_space(state)?;
+            return Err(e);
+        }
+        let lbr = runs.iter().map(|r| u64::from(r.blocks)).sum();
+        let entry = self.build_entry(&template, loc, 5, 1, len, lbr, unique, form, &area)?;
+        self.write_at_loc(loc.part, loc.block, &entry)?;
+        self.target.flush()?;
+        let fid = self.build_fid(
+            &template,
+            &Self::cs0(name),
+            0,
+            loc,
+            u32::try_from(unique & 0xFFFF_FFFF).unwrap_or(0),
+            0,
+        );
+        let links = self.fs.inner.entry(folder)?.links;
+        let result = self.append_fid(state, folder, fid, links);
+        self.commit_counts(state, result, loc, folder, |s| {
+            s.files = s.files.saturating_add(1);
+        })?;
+        Ok(loc.node())
+    }
+
+    /// The blocks an entry holds: its own, its extents and continuations.
+    fn blocks_of(&self, entry: &Entry) -> Result<Vec<Run>> {
+        let bs = self.bs();
+        let (list, aeds) = extents(&self.fs.inner, entry)?;
+        let mut out = vec![Run {
+            part: entry.loc.part,
+            block: entry.loc.block,
+            blocks: 1,
+        }];
+        out.extend(list.iter().map(|&(part, block, len)| Run {
+            part,
+            block,
+            blocks: u32::try_from(len.div_ceil(bs)).unwrap_or(0),
+        }));
+        out.extend(aeds.iter().map(|a| Run {
+            part: a.part,
+            block: a.block,
+            blocks: 1,
+        }));
+        Ok(out)
+    }
+
+    pub(super) fn do_remove(&self, node: NodeId) -> Result<()> {
+        let loc =
+            Loc::from_node(node).ok_or_else(|| Error::unsupported("a node of another volume"))?;
+        let mut guard = self.state();
+        let state = &mut *guard;
+        self.begin(state)?;
+        let entry = self.fs.inner.entry(loc)?;
+        if loc == self.fs.root {
+            return Err(Error::unsupported("the root folder cannot be removed"));
+        }
+        if entry.links > 1 {
+            return Err(Error::unsupported(
+                "a file with several names: remove is by name, which this does not do yet",
+            ));
+        }
+        let is_dir = entry.kind == NodeKind::Directory;
+        if is_dir {
+            let (_, records) = self.folder_records(&entry)?;
+            if records.iter().any(|r| r.2 & 0x08 == 0) {
+                return Err(Error::NotEmpty);
+            }
+        }
+        let parent = *state
+            .parents
+            .get(&loc)
+            .ok_or_else(|| Error::unsupported("an entry no folder names"))?;
+        let parent_entry = self.fs.inner.entry(parent)?;
+        let (data, records) = self.folder_records(&parent_entry)?;
+        let (pos, total, _, _) = *records
+            .iter()
+            .find(|r| r.3 == loc && r.2 & 0x08 == 0)
+            .ok_or_else(|| Error::unsupported("a name that is not in its folder"))?;
+        let mut rec = data
+            .get(pos..pos.saturating_add(total))
+            .ok_or_else(|| Error::unsupported("a name record"))?
+            .to_vec();
+        // Mark deleted; the tag keeps its location.
+        let at_loc = le32(&rec, 12).unwrap_or(0);
+        if let Some(f) = rec.get_mut(18) {
+            *f |= 0x04;
+        }
+        tag::seal(&mut rec, at_loc);
+        let links = if is_dir {
+            parent_entry.links.saturating_sub(1)
+        } else {
+            parent_entry.links
+        };
+        if parent_entry.form == AdForm::Embedded {
+            let mut area = parent_entry.area.clone();
+            if let Some(dest) = area.get_mut(pos..pos.saturating_add(total)) {
+                dest.copy_from_slice(&rec);
+            }
+            self.rewrite_entry(
+                parent,
+                &Edit {
+                    content: Some((AdForm::Embedded, area)),
+                    links: Some(links),
+                    ..Edit::default()
+                },
+            )?;
+        } else {
+            // The record lies in one sector (ours do); one write replaces it.
+            let (list, _) = extents(&self.fs.inner, &parent_entry)?;
+            let mut base = 0u64;
+            let mut disk = None;
+            for (part, block, len) in list {
+                if (pos as u64) < base.saturating_add(len) {
+                    let within = (pos as u64).saturating_sub(base);
+                    let blk = block.saturating_add(
+                        u32::try_from(within.checked_div(self.bs()).unwrap_or(0)).unwrap_or(0),
+                    );
+                    let first = self.fs.inner.resolve(part, blk, 1)?;
+                    disk = first.first().map(|p| {
+                        p.0.saturating_add(within.checked_rem(self.bs()).unwrap_or(0))
+                    });
+                    break;
+                }
+                base = base.saturating_add(len);
+            }
+            let disk =
+                disk.ok_or_else(|| Error::unsupported("a name record outside its folder"))?;
+            let sec = self.tss() as u64;
+            if disk
+                .checked_rem(sec)
+                .unwrap_or(0)
+                .saturating_add(rec.len() as u64)
+                > sec
+            {
+                return Err(Error::unsupported("a name record across a sector"));
+            }
+            self.target.write_at(disk, &rec)?;
+            self.target.flush()?;
+            if is_dir {
+                self.rewrite_entry(
+                    parent,
+                    &Edit {
+                        links: Some(links),
+                        ..Edit::default()
+                    },
+                )?;
+            }
+        }
+        self.target.flush()?;
+        // The last name is gone: the blocks go back.
+        let held = self.blocks_of(&entry)?;
+        self.give_back(state, &held);
+        state.parents.remove(&loc);
+        if is_dir {
+            state.folders = state.folders.saturating_sub(1);
+        } else {
+            state.files = state.files.saturating_sub(1);
+        }
+        self.finish(state)
+    }
+
+    pub(super) fn do_overwrite(
+        &self,
+        node: NodeId,
+        data: &mut dyn Read,
+        len: u64,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let loc =
+            Loc::from_node(node).ok_or_else(|| Error::unsupported("a node of another volume"))?;
+        let mut guard = self.state();
+        let state = &mut *guard;
+        self.begin(state)?;
+        let entry = self.fs.inner.entry(loc)?;
+        if entry.kind != NodeKind::File {
+            return Err(Error::unsupported("only a file's data is replaced"));
+        }
+        let (data_part, _) = self.homes(state)?;
+        let bs = self.bs();
+        let embed = 176u64
+            .saturating_add(u64::from(entry.ea_len))
+            .saturating_add(len)
+            <= self.tss().min(usize::try_from(bs).unwrap_or(512)) as u64;
+        let (runs, form, area) = if embed {
+            let mut inline = vec![0u8; usize::try_from(len).unwrap_or(0)];
+            data.read_exact(&mut inline)
+                .map_err(|e| Error::io(IoContext::Read { offset: 0, len }, e))?;
+            (Vec::new(), AdForm::Embedded, inline)
+        } else {
+            let long = data_part != loc.part;
+            let runs =
+                self.alloc_runs(state, data_part, len.div_ceil(bs), self.max_ads(long), 0)?;
+            let (form, area) = self.encode_ads(loc.part, &runs, len);
+            (runs, form, area)
+        };
+        self.flush_space(state)?;
+        if !runs.is_empty()
+            && let Err(e) = self.stream_into(&runs, data, len, progress)
+        {
+            self.give_back(state, &runs);
+            if !matches!(e, Error::Cancelled) {
+                state.poisoned = true;
+            }
+            self.flush_space(state)?;
+            return Err(e);
+        }
+        let old = self.blocks_of(&entry)?;
+        let lbr = runs.iter().map(|r| u64::from(r.blocks)).sum();
+        let swap = self.rewrite_entry(
+            loc,
+            &Edit {
+                content: Some((form, area)),
+                size: Some(len),
+                lbr: Some(lbr),
+                ..Edit::default()
+            },
+        );
+        if let Err(e) = swap {
+            state.poisoned = true;
+            return Err(e);
+        }
+        self.target.flush()?;
+        // Only the old data blocks are given up: the entry stays.
+        self.give_back(state, old.get(1..).unwrap_or(&[]));
+        self.finish(state)
+    }
+}

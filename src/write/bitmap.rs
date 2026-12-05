@@ -165,6 +165,14 @@ impl SpaceBitmap {
             .unwrap_or(false)
     }
 
+    /// True when the eight blocks of byte `index` are all used.
+    fn is_all_used(&self, index: u32) -> bool {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.raw.get(HEADER.saturating_add(i)))
+            .is_some_and(|b| *b == 0)
+    }
+
     /// Marks `block` free (`free`) or used.
     pub(super) fn set(&mut self, block: u32, free: bool) {
         let Some((at, mask)) = self.byte(block) else {
@@ -230,6 +238,25 @@ impl SpaceBitmap {
             start = start.saturating_add(len.max(1));
         }
         if partial { best } else { None }
+    }
+
+    /// The last free block: entries are taken from the far end so a folder's
+    /// extents keep growing next to each other.
+    pub(super) fn last_free(&self) -> Option<u32> {
+        // A byte at a time while it is all used, then bit by bit.
+        let mut block = self.bits;
+        while block > 0 {
+            let top = block.saturating_sub(1);
+            if top % 8 == 7 && self.is_all_used(top / 8) {
+                block = block.saturating_sub(8);
+                continue;
+            }
+            if self.is_free(top) {
+                return Some(top);
+            }
+            block = top;
+        }
+        None
     }
 
     /// Writes what changed, one sector per write in ascending order.

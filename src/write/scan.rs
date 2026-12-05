@@ -80,6 +80,8 @@ pub(super) struct Scan {
     pub marks: Marks,
     /// Per file entry: (link count stored, names found).
     pub links: HashMap<Loc, (u16, u32)>,
+    /// The folder that holds each named entry (the last name seen).
+    pub parents: HashMap<Loc, Loc>,
     /// Damage found while walking, one line each.
     pub damage: Vec<String>,
     /// Something was met that the writer does not account for (so the
@@ -162,6 +164,7 @@ impl Scan {
             max_unique: 0,
             marks: Marks::new(parts),
             links: HashMap::new(),
+            parents: HashMap::new(),
             damage: Vec::new(),
             unsure: None,
             checked: 0,
@@ -300,6 +303,9 @@ impl Scan {
             };
             let found = &mut self.links.entry(target).or_insert((0, 0)).1;
             *found = found.saturating_add(1);
+            if flags & 0x08 == 0 {
+                self.parents.insert(target, folder);
+            }
             if flags & 0x08 == 0 && seen.insert(target) {
                 todo.push(target);
             }

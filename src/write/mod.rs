@@ -27,6 +27,7 @@
 
 mod bitmap;
 mod mount;
+mod ops;
 mod scan;
 mod tag;
 
@@ -34,3 +35,5 @@ pub use mount::{UdfWrite, mount_writable};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ops;
