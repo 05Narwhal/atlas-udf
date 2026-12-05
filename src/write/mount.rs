@@ -1,0 +1,762 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! Mounting a UDF volume writable: the refusals, the integrity descriptor,
+//! the space bitmaps, `check` and the replay.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use atlas_fs_core::error::{Error, Result};
+use atlas_fs_core::fs::{
+    CheckReport, DirStream, Extent, FileSystem, FileSystemWrite, Metadata, NewTimes, NodeId,
+    ProblemKind, Stream, VolumeInfo, WriteSupport,
+};
+use atlas_fs_core::io::block::{BlockSource, BlockTarget};
+
+use super::bitmap::{Host, SpaceBitmap};
+use super::scan::{Scan, extents};
+use super::tag;
+use crate::{
+    AdForm, Facts, Loc, PartMap, RawMap, TAG_FSD, TAG_LVID, Udf, le16, le32, le64, mount_with,
+    parse_maps, verify_tag,
+};
+
+/// The identifier stamped into the integrity descriptor.
+const IMPL_ID: &[u8] = b"*Disk Atlas";
+/// The newest UDF revision written.
+const MAX_REVISION: u16 = 0x0260;
+
+/// The integrity descriptor, as read.
+pub(super) struct Lvid {
+    /// Volume offset.
+    at: u64,
+    /// Sector number: the tag location.
+    loc: u32,
+    /// The descriptor's bytes (80 + 8 N + implementation use).
+    raw: Vec<u8>,
+    /// Offset of the implementation use area.
+    iu: usize,
+    /// Partition count.
+    n: usize,
+}
+
+impl Lvid {
+    fn read(source: &dyn BlockSource, lvd: &[u8], ss: u64) -> Result<Self> {
+        let len = u64::from(le32(lvd, 432).unwrap_or(0));
+        let loc = le32(lvd, 436).unwrap_or(0);
+        if len == 0 {
+            return Err(Error::unsupported(
+                "a UDF volume without an integrity descriptor",
+            ));
+        }
+        let at = u64::from(loc).saturating_mul(ss);
+        let want = len.min(4096).min(source.len().saturating_sub(at));
+        let mut raw = vec![0u8; usize::try_from(want).unwrap_or(0)];
+        source.read_at(at, &mut raw)?;
+        if verify_tag(&raw, Some(loc)) != Some(TAG_LVID) {
+            return Err(Error::unsupported(
+                "the UDF integrity descriptor is damaged",
+            ));
+        }
+        if le32(&raw, 32).unwrap_or(0) != 0 {
+            return Err(Error::unsupported(
+                "a UDF volume with a chain of integrity descriptors",
+            ));
+        }
+        let n = usize::try_from(le32(&raw, 72).unwrap_or(0)).unwrap_or(usize::MAX);
+        let l_iu = usize::try_from(le32(&raw, 76).unwrap_or(0)).unwrap_or(usize::MAX);
+        let iu = n
+            .checked_mul(8)
+            .and_then(|t| t.checked_add(80))
+            .filter(|_| n <= 64)
+            .ok_or_else(|| Error::unsupported("the UDF integrity descriptor is damaged"))?;
+        let total = iu.checked_add(l_iu).filter(|t| *t <= raw.len());
+        let Some(total) = total else {
+            return Err(Error::unsupported(
+                "the UDF integrity descriptor is damaged",
+            ));
+        };
+        if l_iu < 46 {
+            return Err(Error::unsupported(
+                "the UDF integrity descriptor has no room for an implementation identifier",
+            ));
+        }
+        raw.truncate(total);
+        Ok(Self {
+            at,
+            loc,
+            raw,
+            iu,
+            n,
+        })
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        le32(&self.raw, 28) == Some(0)
+    }
+
+    fn ours(&self) -> bool {
+        self.raw
+            .get(self.iu.saturating_add(1)..self.iu.saturating_add(IMPL_ID.len().saturating_add(1)))
+            == Some(IMPL_ID)
+    }
+
+    fn put(&mut self, at: usize, bytes: &[u8]) {
+        if let Some(dest) = self.raw.get_mut(at..at.saturating_add(bytes.len())) {
+            dest.copy_from_slice(bytes);
+        }
+    }
+
+    pub(super) fn stamp(&mut self) {
+        let mut regid = [0u8; 32];
+        if let Some(id) = regid.get_mut(1..IMPL_ID.len().saturating_add(1)) {
+            id.copy_from_slice(IMPL_ID);
+        }
+        self.put(self.iu, &regid);
+    }
+
+    fn files(&self) -> u32 {
+        le32(&self.raw, self.iu.saturating_add(32)).unwrap_or(0)
+    }
+
+    fn folders(&self) -> u32 {
+        le32(&self.raw, self.iu.saturating_add(36)).unwrap_or(0)
+    }
+
+    fn unique(&self) -> u64 {
+        le64(&self.raw, 40).unwrap_or(0)
+    }
+
+    pub(super) fn set_type(&mut self, open: bool) {
+        self.put(28, &u32::from(!open).to_le_bytes());
+    }
+
+    fn set_counts(&mut self, files: u32, folders: u32, unique: u64) {
+        self.put(self.iu.saturating_add(32), &files.to_le_bytes());
+        self.put(self.iu.saturating_add(36), &folders.to_le_bytes());
+        self.put(40, &unique.to_le_bytes());
+    }
+
+    fn set_free(&mut self, index: usize, free: u32) {
+        self.put(
+            80usize.saturating_add(index.saturating_mul(4)),
+            &free.to_le_bytes(),
+        );
+    }
+
+    fn free(&self, index: usize) -> u32 {
+        le32(&self.raw, 80usize.saturating_add(index.saturating_mul(4))).unwrap_or(0)
+    }
+
+    pub(super) fn write(&mut self, target: &dyn BlockTarget) -> Result<()> {
+        let now = timestamp_now();
+        self.put(16, &now);
+        tag::seal(&mut self.raw, self.loc);
+        target.write_at(self.at, &self.raw)?;
+        target.flush()
+    }
+}
+
+/// The current time as a UDF timestamp (UTC). The inputs are the clock's, not a
+/// disk's.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn timestamp_now() -> [u8; 12] {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    // Civil date from days since 1970-01-01.
+    let z = days.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let mut out = [0u8; 12];
+    // Type 1 (local time), zone 0 = UTC.
+    out[0..2].copy_from_slice(&0x1000u16.to_le_bytes());
+    out[2..4].copy_from_slice(&u16::try_from(year).unwrap_or(1970).to_le_bytes());
+    out[4] = u8::try_from(month).unwrap_or(1);
+    out[5] = u8::try_from(day).unwrap_or(1);
+    out[6] = u8::try_from(rem / 3600).unwrap_or(0);
+    out[7] = u8::try_from(rem % 3600 / 60).unwrap_or(0);
+    out[8] = u8::try_from(rem % 60).unwrap_or(0);
+    out
+}
+
+pub(super) struct State {
+    /// One bitmap per partition that has one.
+    pub(super) maps: Vec<SpaceBitmap>,
+    pub(super) lvid: Lvid,
+    /// Set once the volume is marked open on the medium.
+    opened: bool,
+    files: u32,
+    folders: u32,
+    unique: u64,
+    /// A failed write: nothing more is written.
+    poisoned: bool,
+}
+
+/// A UDF volume mounted writable.
+pub struct UdfWrite {
+    pub(super) fs: Udf,
+    target: Arc<dyn BlockTarget>,
+    /// Blocks the volume's own structures hold, as the scan wants them.
+    fixed: Vec<(u16, u32, u64)>,
+    state: Mutex<State>,
+}
+
+/// What the logical volume descriptor says about the metadata partition
+/// maps: (map index, bitmap file block, flags).
+fn metadata_maps(lvd: &[u8]) -> Vec<(usize, u32, u8)> {
+    let count = usize::try_from(le32(lvd, 268).unwrap_or(0))
+        .unwrap_or(0)
+        .min(64);
+    let mut at = 440usize;
+    let mut out = Vec::new();
+    for index in 0..count {
+        let len = usize::from(lvd.get(at.saturating_add(1)).copied().unwrap_or(0));
+        if len == 0 {
+            break;
+        }
+        if lvd.get(at).copied() == Some(2)
+            && lvd
+                .get(at.saturating_add(5)..at.saturating_add(28))
+                .is_some_and(|id| id.starts_with(b"*UDF Metadata Partition"))
+        {
+            out.push((
+                index,
+                le32(lvd, at.saturating_add(48)).unwrap_or(u32::MAX),
+                lvd.get(at.saturating_add(58)).copied().unwrap_or(0),
+            ));
+        }
+        at = at.saturating_add(len);
+    }
+    out
+}
+
+/// Mounts `target` writable. Refuses, with the reason: write-once and
+/// sparable partitions, read-only or write-once media, strategy 4096,
+/// write-protect flags, a UDF newer than 2.60, a partition without a space
+/// bitmap or with a free-space table, a metadata mirror with a copy of its
+/// own, and a volume left open by another implementation. A volume left open
+/// by Disk Atlas is replayed and closed first.
+pub fn mount_writable(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
+    let mut volume = mount_unreplayed(target)?;
+    volume.replay()?;
+    Ok(volume)
+}
+
+/// Everything `mount_writable` does but the replay.
+fn mount_unreplayed(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
+    let source: Arc<dyn BlockSource> = target.clone();
+    let (fs, facts) = mount_with(source.clone())?;
+    let Facts { ss, lvd, pds } = facts;
+    let revision = lvd.get(240..242).and_then(|b| le16(b, 0)).unwrap_or(0);
+    if revision > MAX_REVISION {
+        return Err(Error::unsupported(format!(
+            "UDF revision {:x}.{:02x} is newer than the 2.60 this writes",
+            revision >> 8,
+            revision & 0xFF
+        )));
+    }
+    if lvd.get(242).copied().unwrap_or(0) & 3 != 0 {
+        return Err(Error::ReadOnly {
+            reason: "the volume is marked write-protected".into(),
+        });
+    }
+    let inner = &fs.inner;
+    if inner.entry(fs.root)?.strategy != 4 {
+        return Err(Error::unsupported("UDF with ICB strategy 4096"));
+    }
+    let bs = inner.bs;
+    let mut maps = Vec::new();
+    let mut fixed: Vec<(u16, u32, u64)> = Vec::new();
+    let raw_maps = parse_maps(&lvd)?;
+    for (index, map) in raw_maps.iter().enumerate() {
+        let part = u16::try_from(index).map_err(|_| Error::unsupported("partition maps"))?;
+        let RawMap::Physical(number) = map else {
+            continue;
+        };
+        let pd = pds
+            .iter()
+            .find(|pd| le16(pd, 22) == Some(*number))
+            .ok_or_else(|| Error::unsupported("a partition without a descriptor"))?;
+        let access = le32(pd, 184).unwrap_or(0);
+        if access != 3 && access != 4 {
+            return Err(Error::ReadOnly {
+                reason: match access {
+                    1 => "the partition is read-only media".into(),
+                    2 => "the partition is write-once media".into(),
+                    _ => "the partition's access type is not rewritable".into(),
+                },
+            });
+        }
+        let len = |at: usize| le32(pd, at).unwrap_or(0) & 0x3FFF_FFFF;
+        if len(56) != 0 {
+            return Err(Error::unsupported(
+                "a partition with an unallocated space table",
+            ));
+        }
+        if len(72) != 0 || len(80) != 0 || len(88) != 0 {
+            return Err(Error::unsupported(
+                "a partition with a freed-space structure or an integrity table",
+            ));
+        }
+        let (blen, bpos) = (u64::from(len(64)), le32(pd, 68).unwrap_or(0));
+        if blen == 0 {
+            return Err(Error::unsupported("a partition without a space bitmap"));
+        }
+        let pieces = inner.resolve(part, bpos, blen)?;
+        maps.push(SpaceBitmap::load(
+            &*source,
+            part,
+            Some(bpos),
+            &pieces,
+            usize::try_from(ss).unwrap_or(2048),
+        )?);
+        fixed.push((part, bpos, blen.div_ceil(bs)));
+    }
+    let under_of = |index: usize| -> Option<u16> {
+        match raw_maps.get(index)? {
+            RawMap::Metadata { part, .. } => raw_maps
+                .iter()
+                .position(|m| matches!(m, RawMap::Physical(n) if n == part))
+                .and_then(|p| u16::try_from(p).ok()),
+            _ => None,
+        }
+    };
+    for (index, bitmap_block, flags) in metadata_maps(&lvd) {
+        let (Some(under), Ok(part)) = (under_of(index), u16::try_from(index)) else {
+            continue;
+        };
+        let Some(RawMap::Metadata { main, mirror, .. }) = raw_maps.get(index) else {
+            continue;
+        };
+        let main_entry = inner.entry(Loc {
+            part: under,
+            block: *main,
+        })?;
+        let main_ext = extents(inner, &main_entry)?;
+        if flags & 1 != 0 && *mirror != u32::MAX {
+            let mirror_entry = inner.entry(Loc {
+                part: under,
+                block: *mirror,
+            })?;
+            if extents(inner, &mirror_entry)? != main_ext {
+                return Err(Error::unsupported(
+                    "a metadata partition whose mirror holds a copy of its own",
+                ));
+            }
+        }
+        for block in [*main, *mirror, bitmap_block] {
+            if block == u32::MAX {
+                continue;
+            }
+            let entry = inner.entry(Loc { part: under, block })?;
+            fixed.push((under, block, 1));
+            let (list, aeds) = extents(inner, &entry)?;
+            fixed.extend(list.iter().map(|&(p, b, l)| (p, b, l.div_ceil(bs))));
+            fixed.extend(aeds.iter().map(|a| (a.part, a.block, 1)));
+        }
+        if bitmap_block == u32::MAX {
+            return Err(Error::unsupported(
+                "a metadata partition without a space bitmap",
+            ));
+        }
+        let bitmap_loc = Loc {
+            part: under,
+            block: bitmap_block,
+        };
+        let bitmap_entry = inner.entry(bitmap_loc)?;
+        let ss_us = usize::try_from(ss).unwrap_or(2048);
+        if bitmap_entry.form == AdForm::Embedded {
+            let disk = inner
+                .resolve(bitmap_loc.part, bitmap_loc.block, bs)?
+                .first()
+                .map(|p| p.0)
+                .ok_or_else(|| Error::unsupported("a metadata bitmap with no block"))?;
+            let mut block = vec![0u8; usize::try_from(bs).unwrap_or(0)];
+            source.read_at(disk, &mut block)?;
+            let header = if bitmap_entry.extended { 216usize } else { 176 };
+            let area_at = header.saturating_add(usize::try_from(bitmap_entry.ea_len).unwrap_or(0));
+            let desc_len = area_at.saturating_add(bitmap_entry.area.len());
+            maps.push(SpaceBitmap::load_embedded(
+                part,
+                Host {
+                    disk,
+                    block,
+                    area_at,
+                    desc_len,
+                    loc: bitmap_loc.block,
+                },
+                bitmap_entry.area.len(),
+                ss_us,
+            )?);
+        } else {
+            let segs = inner.segments(&bitmap_entry)?;
+            let pieces: Vec<(u64, u64)> =
+                segs.iter().filter_map(|s| Some((s.disk?, s.len))).collect();
+            maps.push(SpaceBitmap::load(&*source, part, None, &pieces, ss_us)?);
+        }
+    }
+    if maps.is_empty() {
+        return Err(Error::unsupported("a volume without a space bitmap"));
+    }
+    if let Some(fsd) = Loc::long(&lvd, 248) {
+        let len = u64::from(le32(&lvd, 248).unwrap_or(0) & 0x3FFF_FFFF);
+        fixed.push((fsd.part, fsd.block, len.div_ceil(bs).max(1)));
+        // The system stream directory the file set descriptor names (UDF
+        // 2.00 and later, `mkudffs` writes one): its entry and extents.
+        let desc = inner.read_at_loc(fsd, bs)?;
+        if verify_tag(&desc, Some(fsd.block)) == Some(TAG_FSD)
+            && le32(&desc, 464).unwrap_or(0) & 0x3FFF_FFFF != 0
+            && let Some(stream) = Loc::long(&desc, 464)
+            && let Ok(entry) = inner.entry(stream)
+        {
+            fixed.push((stream.part, stream.block, 1));
+            let (list, aeds) = extents(inner, &entry)?;
+            fixed.extend(list.iter().map(|&(p, b, l)| (p, b, l.div_ceil(bs))));
+            fixed.extend(aeds.iter().map(|a| (a.part, a.block, 1)));
+        }
+    }
+    let lvid = Lvid::read(&*source, &lvd, ss)?;
+    let state = State {
+        maps,
+        files: lvid.files(),
+        folders: lvid.folders(),
+        unique: lvid.unique(),
+        lvid,
+        opened: false,
+        poisoned: false,
+    };
+    Ok(UdfWrite {
+        fs,
+        target,
+        fixed,
+        state: Mutex::new(state),
+    })
+}
+
+impl UdfWrite {
+    pub(super) fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn scan(&self, state: &State) -> Scan {
+        let parts: Vec<(u16, u32)> = state.maps.iter().map(|m| (m.part, m.bits())).collect();
+        Scan::run(&self.fs.inner, self.fs.root, &parts, &self.fixed)
+    }
+
+    /// The problems the volume has, and what the scan found.
+    fn findings(&self, state: &State) -> (Vec<(ProblemKind, String)>, Scan) {
+        let scan = self.scan(state);
+        let mut out: Vec<(ProblemKind, String)> = scan
+            .damage
+            .iter()
+            .map(|m| (ProblemKind::Damage, m.clone()))
+            .collect();
+        if state.lvid.is_open() {
+            out.push((ProblemKind::Leftover, "the volume was not closed".into()));
+        }
+        for m in &state.maps {
+            let (mut leaked, mut taken, mut first_leak, mut first_taken) = (0u64, 0u64, 0u32, 0u32);
+            for block in 0..m.bits() {
+                let used = !m.is_free(block);
+                let referenced = scan.marks.is_marked(m.part, block);
+                if used && !referenced {
+                    leaked = leaked.saturating_add(1);
+                    if leaked == 1 {
+                        first_leak = block;
+                    }
+                } else if !used && referenced {
+                    taken = taken.saturating_add(1);
+                    if taken == 1 {
+                        first_taken = block;
+                    }
+                }
+            }
+            if leaked > 0 && scan.unsure.is_none() {
+                out.push((
+                    ProblemKind::Leftover,
+                    format!("{leaked} blocks marked used that nothing refers to (first: block {first_leak} of partition {})", m.part),
+                ));
+            }
+            if taken > 0 {
+                out.push((
+                    ProblemKind::Damage,
+                    format!("{taken} blocks in use are marked free (first: block {first_taken} of partition {})", m.part),
+                ));
+            }
+        }
+        for (loc, (stored, found)) in &scan.links {
+            if u32::from(*stored) != *found {
+                out.push((
+                    ProblemKind::Leftover,
+                    format!(
+                        "the entry at block {} says {stored} names, {found} found",
+                        loc.block
+                    ),
+                ));
+            }
+        }
+        // Other systems count a hard link or a deleted file their own way:
+        // the counts are checked only on a volume Disk Atlas has written.
+        let ours = state.lvid.ours();
+        if ours && (state.lvid.files(), state.lvid.folders()) != (scan.files, scan.folders) {
+            out.push((
+                ProblemKind::Leftover,
+                format!(
+                    "the integrity descriptor counts {} files and {} folders, {} and {} found",
+                    state.lvid.files(),
+                    state.lvid.folders(),
+                    scan.files,
+                    scan.folders
+                ),
+            ));
+        }
+        if ours && state.lvid.unique() <= scan.max_unique {
+            out.push((
+                ProblemKind::Leftover,
+                "the next unique ID is not past the highest in use".into(),
+            ));
+        }
+        (out, scan)
+    }
+
+    /// Replays a volume that Disk Atlas left open: recount, free what nothing
+    /// refers to, fix the counts, close.
+    fn replay(&mut self) -> Result<()> {
+        let mut state = self.state();
+        if !state.lvid.is_open() {
+            return Ok(());
+        }
+        if !state.lvid.ours() {
+            return Err(Error::unsupported(
+                "the volume was not closed properly by the system that wrote it: run its disk check first",
+            ));
+        }
+        let scan = self.scan(&state);
+        if let Some(why) = &scan.unsure {
+            return Err(Error::unsupported(format!(
+                "the volume was left open and holds structures a replay cannot account for ({why})"
+            )));
+        }
+        if let Some(first) = scan.damage.first() {
+            return Err(Error::unsupported(format!(
+                "the volume was left open and is damaged: {first}"
+            )));
+        }
+        let state = &mut *state;
+        for m in &mut state.maps {
+            for block in 0..m.bits() {
+                let used = !m.is_free(block);
+                let referenced = scan.marks.is_marked(m.part, block);
+                if used != referenced {
+                    m.set(block, !referenced);
+                }
+            }
+            m.flush(&*self.target)?;
+        }
+        self.target.flush()?;
+        for (loc, (stored, found)) in &scan.links {
+            if u32::from(*stored) != *found {
+                self.set_link_count(*loc, u16::try_from(*found).unwrap_or(u16::MAX))?;
+            }
+        }
+        self.target.flush()?;
+        state.files = scan.files;
+        state.folders = scan.folders;
+        state.unique = state.unique.max(scan.max_unique.saturating_add(1));
+        self.write_closed(state)
+    }
+
+    /// Rewrites the link count of the entry at `loc`: one descriptor,
+    /// resealed, in the sectors its CRC covers.
+    pub(super) fn set_link_count(&self, loc: Loc, links: u16) -> Result<()> {
+        let inner = &self.fs.inner;
+        let pieces = inner.resolve(loc.part, loc.block, inner.bs)?;
+        let Some(&(disk, len)) = pieces.first() else {
+            return Ok(());
+        };
+        let mut buf = vec![0u8; usize::try_from(len).unwrap_or(0)];
+        self.target.read_at(disk, &mut buf)?;
+        let id = verify_tag(&buf, Some(loc.block));
+        let (header, ea_at) = match id {
+            Some(crate::TAG_FE) => (176usize, 168usize),
+            Some(crate::TAG_EFE) => (216, 208),
+            _ => return Ok(()),
+        };
+        let used = header
+            .saturating_add(usize::try_from(le32(&buf, ea_at).unwrap_or(0)).unwrap_or(0))
+            .saturating_add(
+                usize::try_from(le32(&buf, ea_at.saturating_add(4)).unwrap_or(0)).unwrap_or(0),
+            )
+            .min(buf.len());
+        if let Some(dest) = buf.get_mut(48..50) {
+            dest.copy_from_slice(&links.to_le_bytes());
+        }
+        if let Some(desc) = buf.get_mut(..used) {
+            tag::seal(desc, loc.block);
+        }
+        let sector = usize::try_from(self.fs.inner.source.sector_size())
+            .unwrap_or(512)
+            .max(512);
+        let end = used.div_ceil(sector).saturating_mul(sector).min(buf.len());
+        if let Some(chunk) = buf.get(..end) {
+            self.target.write_at(disk, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the bitmaps and the counts and marks the volume closed.
+    fn write_closed(&self, state: &mut State) -> Result<()> {
+        for m in &mut state.maps {
+            m.flush(&*self.target)?;
+        }
+        self.target.flush()?;
+        let (files, folders, unique) = (state.files, state.folders, state.unique);
+        let frees: Vec<u32> = state.maps.iter().map(SpaceBitmap::free_count).collect();
+        let parts = state.lvid.n;
+        for (index, free) in frees.iter().enumerate().take(parts) {
+            state.lvid.set_free(index, *free);
+        }
+        state.lvid.set_counts(files, folders, unique);
+        state.lvid.stamp();
+        state.lvid.set_type(false);
+        state.lvid.write(&*self.target)?;
+        state.opened = false;
+        Ok(())
+    }
+}
+
+impl FileSystem for UdfWrite {
+    fn info(&self) -> VolumeInfo {
+        self.fs.info()
+    }
+    fn root(&self) -> NodeId {
+        self.fs.root()
+    }
+    fn metadata(&self, node: NodeId) -> Result<Metadata> {
+        self.fs.metadata(node)
+    }
+    fn lookup(&self, dir: NodeId, name: &str) -> Result<Option<NodeId>> {
+        self.fs.lookup(dir, name)
+    }
+    fn read_dir(&self, dir: NodeId) -> Result<Box<dyn DirStream>> {
+        self.fs.read_dir(dir)
+    }
+    fn extents(&self, node: NodeId, stream: Stream) -> Result<Vec<Extent>> {
+        self.fs.extents(node, stream)
+    }
+    fn open(&self, node: NodeId, stream: Stream) -> Result<Arc<dyn BlockSource>> {
+        self.fs.open(node, stream)
+    }
+    fn writer(&self) -> Option<&dyn FileSystemWrite> {
+        Some(self)
+    }
+}
+
+fn not_yet() -> Error {
+    Error::unsupported("UDF writing is not finished yet")
+}
+
+impl FileSystemWrite for UdfWrite {
+    fn write_support(&self, _node: NodeId) -> WriteSupport {
+        WriteSupport::none("UDF writing is not finished yet")
+    }
+    fn create_dir(&self, _: NodeId, _: &str, _: &NewTimes) -> Result<NodeId> {
+        Err(not_yet())
+    }
+    fn create_file(
+        &self,
+        _: NodeId,
+        _: &str,
+        _: &mut dyn std::io::Read,
+        _: u64,
+        _: &NewTimes,
+        _: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
+    ) -> Result<NodeId> {
+        Err(not_yet())
+    }
+    fn overwrite(
+        &self,
+        _: NodeId,
+        _: &mut dyn std::io::Read,
+        _: u64,
+        _: &NewTimes,
+        _: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
+    ) -> Result<()> {
+        Err(not_yet())
+    }
+    fn rename(&self, _: NodeId, _: NodeId, _: &str) -> Result<()> {
+        Err(not_yet())
+    }
+    fn remove(&self, _: NodeId) -> Result<()> {
+        Err(not_yet())
+    }
+    fn check_name(&self, _: NodeId, _: &str) -> Result<()> {
+        Err(not_yet())
+    }
+
+    fn check(&self) -> Result<CheckReport> {
+        let state = self.state();
+        let (problems, scan) = self.findings(&state);
+        let mut report = CheckReport {
+            checked: scan.checked,
+            ..CheckReport::default()
+        };
+        for (kind, message) in problems {
+            report.add(kind, message);
+        }
+        Ok(report)
+    }
+
+    fn close(&self) -> Result<()> {
+        let mut state = self.state();
+        if state.poisoned || !state.opened {
+            return Ok(());
+        }
+        self.write_closed(&mut state)
+    }
+}
+
+impl UdfWrite {
+    /// The partition kinds, for tests and the report.
+    #[doc(hidden)]
+    pub fn partition_kinds(&self) -> Vec<&'static str> {
+        self.fs
+            .inner
+            .maps
+            .iter()
+            .map(|m| match m {
+                PartMap::Physical { .. } => "physical",
+                PartMap::Metadata { .. } => "metadata",
+                PartMap::Unsupported(_) => "unsupported",
+            })
+            .collect()
+    }
+}
+
+/// The problems `check` reports on `bytes` as they are, replay not run
+/// (tests).
+#[cfg(test)]
+pub(super) fn findings_of(bytes: Vec<u8>) -> String {
+    let target = Arc::new(atlas_fs_core::io::block::MemTarget::new(bytes));
+    match mount_unreplayed(target) {
+        Ok(volume) => {
+            let state = volume.state();
+            let (problems, _) = volume.findings(&state);
+            problems
+                .iter()
+                .map(|(k, m)| format!("{k:?}: {m}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+        Err(e) => format!("error: {e}"),
+    }
+}

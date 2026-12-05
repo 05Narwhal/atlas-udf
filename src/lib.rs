@@ -111,6 +111,8 @@ const WINDOW: u64 = 32 * 1024;
 const TAG_PVD: u16 = 1;
 const TAG_AVDP: u16 = 2;
 const TAG_PD: u16 = 5;
+const TAG_LVID: u16 = 9;
+const TAG_SBD: u16 = 264;
 const TAG_LVD: u16 = 6;
 const TAG_TD: u16 = 8;
 const TAG_FSD: u16 = 256;
@@ -301,7 +303,7 @@ fn timestamp(b: &[u8]) -> Option<Timestamp> {
 }
 
 /// A block of a partition, by partition reference number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Loc {
     part: u16,
     block: u32,
@@ -384,6 +386,21 @@ struct Entry {
     form: AdForm,
     /// The allocation descriptors, or the embedded data.
     area: Vec<u8>,
+    /// The ICB tag's file type byte (the writer's operations read it).
+    #[allow(dead_code)]
+    file_type: u8,
+    /// The ICB strategy type (4 and 4096 exist).
+    strategy: u16,
+    /// The link count, the unique ID and the length of the extended attributes
+    /// (the writer's check counts and keeps them).
+    links: u16,
+    unique: u64,
+    ea_len: u32,
+    /// Whether the entry points at an extended attribute or a stream
+    /// directory ICB of its own (space the writer does not account for).
+    side_icb: bool,
+    /// Whether this was an extended file entry.
+    extended: bool,
 }
 
 struct Inner {
@@ -562,6 +579,12 @@ impl Inner {
             _ => NodeKind::Other,
         };
         let time = |off: usize| buf.get(off..off.saturating_add(12)).and_then(timestamp);
+        let icb_len = |off: usize| le32(&buf, off).unwrap_or(0);
+        let (unique_at, side_icb) = if id == TAG_EFE {
+            (200usize, icb_len(136) != 0 || icb_len(152) != 0)
+        } else {
+            (160, icb_len(112) != 0)
+        };
         Ok(Entry {
             loc,
             kind,
@@ -574,6 +597,13 @@ impl Inner {
             created: ctime.and_then(time),
             form,
             area,
+            file_type,
+            strategy: le16(&buf, 20).unwrap_or(0),
+            links: le16(&buf, 48).unwrap_or(0),
+            unique: le64(&buf, unique_at).unwrap_or(0),
+            ea_len,
+            side_icb,
+            extended: id == TAG_EFE,
         })
     }
 
@@ -915,6 +945,8 @@ struct Vds {
     /// The logical volume descriptor and its sequence number.
     lvd: Option<(u32, Vec<u8>)>,
     label: Option<String>,
+    /// The partition descriptors as read: (sequence, bytes).
+    raw_parts: Vec<(u32, Vec<u8>)>,
 }
 
 /// Reads one volume descriptor sequence.
@@ -953,6 +985,16 @@ fn read_vds(source: &dyn BlockSource, ss: u64, extent: (u32, u32)) -> Vds {
                 if let (Some(number), Some(start), Some(plen)) =
                     (le16(&buf, 22), le32(&buf, 188), le32(&buf, 192))
                 {
+                    let newer = vds
+                        .raw_parts
+                        .iter()
+                        .find(|(_, old)| le16(old, 22) == Some(number))
+                        .is_none_or(|(old, _)| *old < seq);
+                    if newer {
+                        vds.raw_parts
+                            .retain(|(_, old)| le16(old, 22) != Some(number));
+                        vds.raw_parts.push((seq, buf.clone()));
+                    }
                     match vds.parts.iter_mut().find(|p| p.1 == number) {
                         Some(old) if old.0 < seq => *old = (seq, number, start, plen),
                         Some(_) => {}
@@ -1032,8 +1074,22 @@ fn parse_maps(lvd: &[u8]) -> Result<Vec<RawMap>> {
     Ok(maps)
 }
 
+/// What the writer needs of the descriptors `mount` read.
+struct Facts {
+    /// Sector size.
+    ss: u64,
+    /// The logical volume descriptor.
+    lvd: Vec<u8>,
+    /// The partition descriptors, as read.
+    pds: Vec<Vec<u8>>,
+}
+
 /// Mounts a UDF volume.
 pub fn mount(source: Arc<dyn BlockSource>) -> Result<Udf> {
+    mount_with(source).map(|(udf, _)| udf)
+}
+
+fn mount_with(source: Arc<dyn BlockSource>) -> Result<(Udf, Facts)> {
     let anchor = find_anchor(&*source)?;
     let ss = anchor.sector;
     let mut vds = read_vds(&*source, ss, anchor.main);
@@ -1184,7 +1240,12 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Udf> {
         _ => None,
     });
     info.local_times = false;
-    Ok(Udf { inner, root, info })
+    let facts = Facts {
+        ss,
+        lvd,
+        pds: vds.raw_parts.into_iter().map(|(_, pd)| pd).collect(),
+    };
+    Ok((Udf { inner, root, info }, facts))
 }
 
 impl Udf {
@@ -1434,6 +1495,9 @@ impl FileSystem for Udf {
         self.inner.content(&entry)
     }
 }
+
+mod write;
+pub use write::{UdfWrite, mount_writable};
 
 #[cfg(test)]
 mod tests;
