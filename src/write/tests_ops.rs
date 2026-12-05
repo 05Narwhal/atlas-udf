@@ -186,3 +186,155 @@ fn every_operation_cut_off_anywhere_recovers() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+const ALL: [&str; 9] = [
+    "hd102-512.img",
+    "hd102-2048.img",
+    "hd201-512.img",
+    "hd201-2048.img",
+    "win102.img",
+    "win150.img",
+    "win200.img",
+    "win201.img",
+    "win250.img",
+];
+
+/// Every root name of `volume` with its kind.
+fn root_items(volume: &super::UdfWrite) -> Vec<(String, atlas_fs_core::fs::NodeKind)> {
+    use atlas_fs_core::fs::FileSystem;
+    ops::top_names(volume)
+        .unwrap()
+        .into_iter()
+        .map(|name| {
+            let node = volume.lookup(volume.root(), &name).unwrap().unwrap();
+            (name, volume.metadata(node).unwrap().kind)
+        })
+        .collect()
+}
+
+/// Work on what Disk Atlas did not write: remove, overwrite and create beside
+/// the files the kernel and Windows made, on every volume. A refusal is
+/// counted and printed, anything else must leave `check` clean and every
+/// other file as it was.
+#[test]
+fn files_the_writer_did_not_make_can_be_removed_overwritten_and_added_to() {
+    use atlas_fs_core::fs::{FileSystem, NodeKind};
+    let mut problems = Vec::new();
+    let mut refused = Vec::new();
+    for image in ALL {
+        let probe = mount_writable(Arc::new(MemTarget::new(fixture(image)))).unwrap();
+        let items = root_items(&probe);
+        for (name, kind) in &items {
+            for action in ["remove", "overwrite", "create-in"] {
+                if (action == "create-in") != (*kind == NodeKind::Directory)
+                    && action == "create-in"
+                {
+                    continue;
+                }
+                if *kind == NodeKind::Directory && action == "overwrite" {
+                    continue;
+                }
+                let target = Arc::new(MemTarget::new(fixture(image)));
+                let volume = mount_writable(target.clone()).unwrap();
+                let node = volume.lookup(volume.root(), name).unwrap().unwrap();
+                let others: Vec<String> = items
+                    .iter()
+                    .map(|i| i.0.clone())
+                    .filter(|n| n != name)
+                    .collect();
+                let before: Vec<(String, Vec<u8>)> = others
+                    .iter()
+                    .filter_map(|n| read_file(&volume, n).map(|b| (n.clone(), b)))
+                    .collect();
+                let data = ops::Data {
+                    len: 3 * 512 + 1,
+                    seed: 9,
+                };
+                let result = {
+                    let w = volume.writer().unwrap();
+                    let mut go = |_: u64| std::ops::ControlFlow::Continue(());
+                    let times = atlas_fs_core::fs::NewTimes::default();
+                    match action {
+                        "remove" => w.remove(node),
+                        "overwrite" => {
+                            w.overwrite(node, &mut data.reader(), data.len, &times, &mut go)
+                        }
+                        _ => w
+                            .create_file(
+                                node,
+                                "added.bin",
+                                &mut data.reader(),
+                                data.len,
+                                &times,
+                                &mut go,
+                            )
+                            .map(|_| ()),
+                    }
+                };
+                if let Err(e) = result {
+                    refused.push(format!("{image} {action} {name}: {e}"));
+                    // A refusal leaves the volume as it was, and usable.
+                    let report = volume.check().unwrap();
+                    if !report.is_clean() {
+                        problems.push(format!(
+                            "{image} {action} {name}: after a refusal {:?}",
+                            report.problems
+                        ));
+                    }
+                    continue;
+                }
+                let report = volume.check().unwrap();
+                if !report.is_clean() {
+                    problems.push(format!("{image} {action} {name}: {:?}", report.problems));
+                }
+                let again = mount_writable(Arc::new(MemTarget::new(target.snapshot()))).unwrap();
+                for (n, bytes) in &before {
+                    if read_file(&again, n).as_ref() != Some(bytes) {
+                        problems.push(format!("{image} {action} {name}: {n} changed"));
+                    }
+                }
+            }
+        }
+    }
+    // The only refusals allowed: a folder with names in it, and a file with
+    // several names (remove is by name, which the call cannot say).
+    for line in &refused {
+        if !line.contains("not empty") && !line.contains("several names") {
+            problems.push(format!("refused for another reason: {line}"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+fn read_file(volume: &super::UdfWrite, name: &str) -> Option<Vec<u8>> {
+    use atlas_fs_core::fs::{FileSystem, Stream};
+    let node = volume.lookup(volume.root(), name).ok()??;
+    if volume.metadata(node).ok()?.kind != atlas_fs_core::fs::NodeKind::File {
+        return None;
+    }
+    let source = volume.open(node, Stream::Data).ok()?;
+    let mut bytes = vec![0u8; usize::try_from(source.len()).ok()?];
+    atlas_fs_core::io::block::BlockSource::read_at(&*source, 0, &mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// A refused operation leaves the volume clean and usable.
+#[test]
+fn a_refused_operation_leaves_the_volume_usable() {
+    use atlas_fs_core::fs::FileSystem;
+    let target = Arc::new(MemTarget::new(fixture("win201.img")));
+    let volume = mount_writable(target.clone()).unwrap();
+    let docs = ops::find(&volume, "docs").ok();
+    let folder = docs.unwrap_or_else(|| volume.root());
+    let w = volume.writer().unwrap();
+    // The root is never removed; a name that exists is refused; both refuse.
+    assert!(w.remove(volume.root()).is_err());
+    assert!(
+        w.create_dir(volume.root(), "", &Default::default())
+            .is_err()
+    );
+    assert!(volume.check().unwrap().is_clean());
+    w.create_dir(folder, "after the refusals", &Default::default())
+        .unwrap();
+    assert!(volume.check().unwrap().is_clean());
+}

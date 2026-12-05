@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
-    CheckReport, DirStream, Extent, FileSystem, FileSystemWrite, Metadata, NewTimes, NodeId,
-    ProblemKind, Stream, VolumeInfo, WriteSupport,
+    Allowed, CheckReport, DirStream, Extent, FileSystem, FileSystemWrite, Metadata, NewTimes,
+    NodeId, ProblemKind, Stream, VolumeInfo, WriteSupport,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 
@@ -730,10 +730,17 @@ impl UdfWrite {
         }
         self.target.flush()?;
         let (files, folders, unique) = (state.files, state.folders, state.unique);
-        let frees: Vec<u32> = state.maps.iter().map(SpaceBitmap::free_count).collect();
+        // The table has one entry per partition map: by reference number.
         let parts = state.lvid.n;
-        for (index, free) in frees.iter().enumerate().take(parts) {
-            state.lvid.set_free(index, *free);
+        let frees: Vec<(usize, u32)> = state
+            .maps
+            .iter()
+            .map(|m| (usize::from(m.part), m.free_count()))
+            .collect();
+        for (index, free) in frees {
+            if index < parts {
+                state.lvid.set_free(index, free);
+            }
         }
         state.lvid.set_counts(files, folders, unique);
         state.lvid.stamp();
@@ -773,7 +780,9 @@ impl FileSystem for UdfWrite {
 
 impl FileSystemWrite for UdfWrite {
     fn write_support(&self, _node: NodeId) -> WriteSupport {
-        WriteSupport::all()
+        let mut support = WriteSupport::all();
+        support.rename = Allowed::No("renaming on UDF is not finished yet".into());
+        support
     }
     fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
         self.do_create_dir(parent, name, times)

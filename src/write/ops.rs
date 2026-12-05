@@ -209,6 +209,27 @@ impl UdfWrite {
         Ok(())
     }
 
+    /// Writes `data` starting `skip` bytes into the partition block `block`,
+    /// through every piece the range lies in (a metadata partition's blocks
+    /// need not be contiguous on the medium).
+    fn write_range(&self, part: u16, block: u32, skip: usize, data: &[u8]) -> Result<()> {
+        let total = skip.saturating_add(data.len());
+        let mut at = 0usize;
+        for (disk, len) in self.fs.inner.resolve(part, block, total as u64)? {
+            let end = at.saturating_add(usize::try_from(len).unwrap_or(0));
+            let from = at.max(skip);
+            let to = end.min(total);
+            if from < to
+                && let Some(chunk) = data.get(from.saturating_sub(skip)..to.saturating_sub(skip))
+            {
+                self.target
+                    .write_at(disk.saturating_add(from.saturating_sub(at) as u64), chunk)?;
+            }
+            at = end;
+        }
+        Ok(())
+    }
+
     /// The file entry at `loc` as a new version of itself: the edits applied,
     /// resealed, written in one sector. Refuses an entry whose CRC span would
     /// not lie in one sector.
@@ -757,14 +778,7 @@ impl UdfWrite {
             let in_block = within.checked_rem(bs).unwrap_or(0);
             let take = rest.len().min(run_end.saturating_sub(within));
             let (head, tail) = rest.split_at(take);
-            let mut piece_pos = block;
-            let _ = &mut piece_pos;
-            let mut disk_off = 0u64;
-            for (disk, _) in inner.resolve(run.part, block, 1)? {
-                disk_off = disk;
-            }
-            self.target
-                .write_at(disk_off.saturating_add(in_block as u64), head)?;
+            self.write_range(run.part, block, in_block, head)?;
             pos = pos.saturating_add(take);
             rest = tail;
         }
@@ -834,12 +848,7 @@ impl UdfWrite {
         Ok(())
     }
 
-    pub(super) fn do_create_dir(
-        &self,
-        parent: NodeId,
-        name: &str,
-        _times: &NewTimes,
-    ) -> Result<NodeId> {
+    fn create_dir_body(&self, parent: NodeId, name: &str, _times: &NewTimes) -> Result<NodeId> {
         self.do_check_name(parent, name)?;
         let folder = self.folder_loc(parent)?;
         let mut guard = self.state();
@@ -881,10 +890,65 @@ impl UdfWrite {
         );
         let links = parent_entry.links.saturating_add(1);
         let result = self.append_fid(state, folder, fid, links);
-        self.commit_counts(state, result, loc, folder, |s| {
+        self.commit_counts(state, result, loc, folder, &[run], |s| {
             s.folders = s.folders.saturating_add(1);
         })?;
         Ok(loc.node())
+    }
+
+    /// A refused or cancelled operation leaves the volume as it was: if it was
+    /// opened for the operation it is closed again. A failed write poisons the
+    /// session instead (the next mount repairs).
+    fn settle<T>(&self, result: Result<T>) -> Result<T> {
+        if let Err(e) = &result {
+            let mut state = self.state();
+            let wrote = matches!(e, Error::Io { .. } | Error::AccessDenied { .. });
+            if wrote {
+                state.poisoned = true;
+            } else if state.opened && !state.poisoned {
+                let _ = self.finish(&mut state);
+            }
+        }
+        result
+    }
+
+    pub(super) fn do_create_dir(
+        &self,
+        parent: NodeId,
+        name: &str,
+        times: &NewTimes,
+    ) -> Result<NodeId> {
+        let result = self.create_dir_body(parent, name, times);
+        self.settle(result)
+    }
+
+    pub(super) fn do_create_file(
+        &self,
+        parent: NodeId,
+        name: &str,
+        data: &mut dyn Read,
+        len: u64,
+        times: &NewTimes,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<NodeId> {
+        let result = self.create_file_body(parent, name, data, len, times, progress);
+        self.settle(result)
+    }
+
+    pub(super) fn do_remove(&self, node: NodeId) -> Result<()> {
+        let result = self.remove_body(node);
+        self.settle(result)
+    }
+
+    pub(super) fn do_overwrite(
+        &self,
+        node: NodeId,
+        data: &mut dyn Read,
+        len: u64,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let result = self.overwrite_body(node, data, len, progress);
+        self.settle(result)
     }
 
     /// After the commit write of an operation: the counts, the unique ID, the
@@ -895,10 +959,18 @@ impl UdfWrite {
         result: Result<()>,
         loc: Loc,
         parent: Loc,
+        undo: &[Run],
         bump: impl FnOnce(&mut State),
     ) -> Result<()> {
         if let Err(e) = result {
-            state.poisoned = true;
+            // A refusal (no room for the name) leaves nothing referring to the
+            // new blocks: they are given back. Anything else may have written.
+            if matches!(e, Error::NoSpace { .. } | Error::Unsupported(_)) {
+                self.give_back(state, undo);
+                self.flush_space(state)?;
+            } else {
+                state.poisoned = true;
+            }
             return Err(e);
         }
         bump(state);
@@ -907,7 +979,7 @@ impl UdfWrite {
         self.finish(state)
     }
 
-    pub(super) fn do_create_file(
+    fn create_file_body(
         &self,
         parent: NodeId,
         name: &str,
@@ -976,8 +1048,10 @@ impl UdfWrite {
             0,
         );
         let links = self.fs.inner.entry(folder)?.links;
+        let mut undo = runs.clone();
+        undo.push(entry_run);
         let result = self.append_fid(state, folder, fid, links);
-        self.commit_counts(state, result, loc, folder, |s| {
+        self.commit_counts(state, result, loc, folder, &undo, |s| {
             s.files = s.files.saturating_add(1);
         })?;
         Ok(loc.node())
@@ -1005,7 +1079,7 @@ impl UdfWrite {
         Ok(out)
     }
 
-    pub(super) fn do_remove(&self, node: NodeId) -> Result<()> {
+    fn remove_body(&self, node: NodeId) -> Result<()> {
         let loc =
             Loc::from_node(node).ok_or_else(|| Error::unsupported("a node of another volume"))?;
         let mut guard = self.state();
@@ -1120,7 +1194,7 @@ impl UdfWrite {
         self.finish(state)
     }
 
-    pub(super) fn do_overwrite(
+    fn overwrite_body(
         &self,
         node: NodeId,
         data: &mut dyn Read,
