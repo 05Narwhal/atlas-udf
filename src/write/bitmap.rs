@@ -117,6 +117,11 @@ impl SpaceBitmap {
         if verify_tag(&raw, None) != Some(TAG_SBD) {
             return Err(bad_tag(u64::from(host.loc), TAG_SBD));
         }
+        if host.desc_len > ss.max(512) {
+            return Err(atlas_fs_core::error::Error::unsupported(
+                "a metadata bitmap kept in an entry larger than one sector",
+            ));
+        }
         let bits = le32(&raw, 16).unwrap_or(0);
         let bytes = usize::try_from(le32(&raw, 20).unwrap_or(0)).unwrap_or(usize::MAX);
         if bytes < usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX)

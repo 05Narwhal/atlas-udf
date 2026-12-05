@@ -63,6 +63,21 @@ impl Lvid {
                 "a UDF volume with a chain of integrity descriptors",
             ));
         }
+        // The prevailing descriptor is the last in its extent: a second one
+        // after this one means this is not it.
+        if len > ss {
+            let next_loc = loc.saturating_add(1);
+            let mut head = vec![0u8; usize::try_from(ss.min(4096)).unwrap_or(2048)];
+            let next_at = at.saturating_add(ss);
+            if next_at.saturating_add(head.len() as u64) <= source.len()
+                && source.read_at(next_at, &mut head).is_ok()
+                && verify_tag(&head, Some(next_loc)) == Some(TAG_LVID)
+            {
+                return Err(Error::unsupported(
+                    "a UDF volume with a chain of integrity descriptors",
+                ));
+            }
+        }
         let n = usize::try_from(le32(&raw, 72).unwrap_or(0)).unwrap_or(usize::MAX);
         let l_iu = usize::try_from(le32(&raw, 76).unwrap_or(0)).unwrap_or(usize::MAX);
         let iu = n
@@ -82,6 +97,15 @@ impl Lvid {
             ));
         }
         raw.truncate(total);
+        // The minimum revision a writer must know (implementation use +42).
+        let min_write = le16(&raw, iu.saturating_add(42)).unwrap_or(0);
+        if min_write > MAX_REVISION {
+            return Err(Error::unsupported(format!(
+                "a volume that needs a UDF writer of revision {:x}.{:02x}, newer than the 2.60 this writes",
+                min_write >> 8,
+                min_write & 0xFF
+            )));
+        }
         Ok(Self {
             at,
             loc,
@@ -105,6 +129,11 @@ impl Lvid {
         if let Some(dest) = self.raw.get_mut(at..at.saturating_add(bytes.len())) {
             dest.copy_from_slice(bytes);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_min_write_for_test(&mut self, revision: u16) {
+        self.put(self.iu.saturating_add(42), &revision.to_le_bytes());
     }
 
     pub(super) fn stamp(&mut self) {
@@ -192,8 +221,11 @@ pub(super) struct State {
     /// One bitmap per partition that has one.
     pub(super) maps: Vec<SpaceBitmap>,
     pub(super) lvid: Lvid,
-    /// Set once the volume is marked open on the medium.
+    /// Set while the volume is marked open on the medium by this session.
     opened: bool,
+    /// The tree has been scanned and vetted this session: the counts are the
+    /// scan's, kept up to date by every operation.
+    scanned: bool,
     files: u32,
     folders: u32,
     unique: u64,
@@ -208,6 +240,13 @@ pub struct UdfWrite {
     /// Blocks the volume's own structures hold, as the scan wants them.
     fixed: Vec<(u16, u32, u64)>,
     state: Mutex<State>,
+}
+
+/// What the first write found out about the volume.
+struct Vetted {
+    scan: Scan,
+    /// Disk Atlas left it open: it is repaired before use.
+    repair: bool,
 }
 
 /// What the logical volume descriptor says about the metadata partition
@@ -246,16 +285,20 @@ fn metadata_maps(lvd: &[u8]) -> Vec<(usize, u32, u8)> {
 /// own, and a volume left open by another implementation. A volume left open
 /// by Disk Atlas is replayed and closed first.
 pub fn mount_writable(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
-    let mut volume = mount_unreplayed(target)?;
-    volume.replay()?;
-    Ok(volume)
+    mount_unreplayed(target)
 }
 
-/// Everything `mount_writable` does but the replay.
+/// Mounting writes nothing. The first write of any change vets the volume
+/// (scans the whole tree, refuses what it cannot account for, replays a
+/// volume Disk Atlas left open) and only then opens and stamps it.
 fn mount_unreplayed(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
     let source: Arc<dyn BlockSource> = target.clone();
     let (fs, facts) = mount_with(source.clone())?;
     let Facts { ss, lvd, pds } = facts;
+    // One target sector: the unit a write is all or nothing in.
+    let tss = usize::try_from(target.sector_size())
+        .unwrap_or(512)
+        .max(512);
     let revision = lvd.get(240..242).and_then(|b| le16(b, 0)).unwrap_or(0);
     if revision > MAX_REVISION {
         return Err(Error::unsupported(format!(
@@ -312,13 +355,7 @@ fn mount_unreplayed(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
             return Err(Error::unsupported("a partition without a space bitmap"));
         }
         let pieces = inner.resolve(part, bpos, blen)?;
-        maps.push(SpaceBitmap::load(
-            &*source,
-            part,
-            Some(bpos),
-            &pieces,
-            usize::try_from(ss).unwrap_or(2048),
-        )?);
+        maps.push(SpaceBitmap::load(&*source, part, Some(bpos), &pieces, tss)?);
         fixed.push((part, bpos, blen.div_ceil(bs)));
     }
     let under_of = |index: usize| -> Option<u16> {
@@ -342,7 +379,10 @@ fn mount_unreplayed(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
             block: *main,
         })?;
         let main_ext = extents(inner, &main_entry)?;
-        if flags & 1 != 0 && *mirror != u32::MAX {
+        // Whatever the duplicate flag says: a mirror whose extents differ from
+        // the main file's would need writing twice, which is not done.
+        let _ = flags;
+        if *mirror != u32::MAX {
             let mirror_entry = inner.entry(Loc {
                 part: under,
                 block: *mirror,
@@ -373,7 +413,7 @@ fn mount_unreplayed(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
             block: bitmap_block,
         };
         let bitmap_entry = inner.entry(bitmap_loc)?;
-        let ss_us = usize::try_from(ss).unwrap_or(2048);
+        let ss_us = tss;
         if bitmap_entry.form == AdForm::Embedded {
             let disk = inner
                 .resolve(bitmap_loc.part, bitmap_loc.block, bs)?
@@ -432,6 +472,7 @@ fn mount_unreplayed(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
         unique: lvid.unique(),
         lvid,
         opened: false,
+        scanned: false,
         poisoned: false,
     };
     Ok(UdfWrite {
@@ -463,6 +504,35 @@ impl UdfWrite {
         if state.lvid.is_open() {
             out.push((ProblemKind::Leftover, "the volume was not closed".into()));
         }
+        out.extend(self.space_findings(state, &scan));
+        // Other systems count a hard link or a deleted file their own way:
+        // the counts are checked only on a volume Disk Atlas has written.
+        let ours = state.lvid.ours();
+        if ours && (state.lvid.files(), state.lvid.folders()) != (scan.files, scan.folders) {
+            out.push((
+                ProblemKind::Leftover,
+                format!(
+                    "the integrity descriptor counts {} files and {} folders, {} and {} found",
+                    state.lvid.files(),
+                    state.lvid.folders(),
+                    scan.files,
+                    scan.folders
+                ),
+            ));
+        }
+        if ours && state.lvid.unique() <= scan.max_unique {
+            out.push((
+                ProblemKind::Leftover,
+                "the next unique ID is not past the highest in use".into(),
+            ));
+        }
+        (out, scan)
+    }
+
+    /// The problems of space and names the walk found (not the counts, which
+    /// are taken from the walk).
+    fn space_findings(&self, state: &State, scan: &Scan) -> Vec<(ProblemKind, String)> {
+        let mut out = Vec::new();
         for m in &state.maps {
             let (mut leaked, mut taken, mut first_leak, mut first_taken) = (0u64, 0u64, 0u32, 0u32);
             for block in 0..m.bits() {
@@ -504,54 +574,49 @@ impl UdfWrite {
                 ));
             }
         }
-        // Other systems count a hard link or a deleted file their own way:
-        // the counts are checked only on a volume Disk Atlas has written.
-        let ours = state.lvid.ours();
-        if ours && (state.lvid.files(), state.lvid.folders()) != (scan.files, scan.folders) {
-            out.push((
-                ProblemKind::Leftover,
-                format!(
-                    "the integrity descriptor counts {} files and {} folders, {} and {} found",
-                    state.lvid.files(),
-                    state.lvid.folders(),
-                    scan.files,
-                    scan.folders
-                ),
-            ));
-        }
-        if ours && state.lvid.unique() <= scan.max_unique {
-            out.push((
-                ProblemKind::Leftover,
-                "the next unique ID is not past the highest in use".into(),
-            ));
-        }
-        (out, scan)
+        out
     }
 
-    /// Replays a volume that Disk Atlas left open: recount, free what nothing
-    /// refers to, fix the counts, close.
-    fn replay(&mut self) -> Result<()> {
-        let mut state = self.state();
-        if !state.lvid.is_open() {
-            return Ok(());
-        }
-        if !state.lvid.ours() {
+    /// What a first write has to know before it touches anything: whether
+    /// this volume may be written, and whether it must be repaired first.
+    /// Reads only.
+    fn vet(&self, state: &State) -> Result<Vetted> {
+        let open = state.lvid.is_open();
+        if open && !state.lvid.ours() {
             return Err(Error::unsupported(
                 "the volume was not closed properly by the system that wrote it: run its disk check first",
             ));
         }
-        let scan = self.scan(&state);
+        let scan = self.scan(state);
         if let Some(why) = &scan.unsure {
             return Err(Error::unsupported(format!(
-                "the volume was left open and holds structures a replay cannot account for ({why})"
+                "the volume holds structures this writer cannot account for ({why})"
             )));
         }
         if let Some(first) = scan.damage.first() {
             return Err(Error::unsupported(format!(
-                "the volume was left open and is damaged: {first}"
+                "the volume is damaged: {first}: run the disk check of the system that wrote it first"
             )));
         }
-        let state = &mut *state;
+        if !open && let Some((_, message)) = self.space_findings(state, &scan).first() {
+            return Err(Error::unsupported(format!(
+                "the volume is not consistent: {message}: run the disk check of the system that wrote it first"
+            )));
+        }
+        Ok(Vetted { scan, repair: open })
+    }
+
+    /// Whether writing this volume will first repair it (it was left open by
+    /// Disk Atlas), or why it cannot be written. Writes nothing: the app asks
+    /// before the person confirms.
+    pub fn write_check(&self) -> Result<bool> {
+        let state = self.state();
+        self.vet(&state).map(|v| v.repair)
+    }
+
+    /// Repairs a volume Disk Atlas left open: frees what nothing refers to and
+    /// puts link counts right. The walk `scan` found nothing it cannot explain.
+    fn repair(&self, state: &mut State, scan: &Scan) -> Result<()> {
         for m in &mut state.maps {
             for block in 0..m.bits() {
                 let used = !m.is_free(block);
@@ -568,11 +633,52 @@ impl UdfWrite {
                 self.set_link_count(*loc, u16::try_from(*found).unwrap_or(u16::MAX))?;
             }
         }
-        self.target.flush()?;
-        state.files = scan.files;
-        state.folders = scan.folders;
-        state.unique = state.unique.max(scan.max_unique.saturating_add(1));
-        self.write_closed(state)
+        self.target.flush()
+    }
+
+    /// Before the first write of a change: vet and repair on the first call of
+    /// a session, then mark the volume open, stamped with Disk Atlas's
+    /// identifier, and flush. A failure poisons the session.
+    pub(super) fn begin(&self, state: &mut State) -> Result<()> {
+        if state.poisoned {
+            return Err(Error::ReadOnly {
+                reason: "an earlier write failed: open the volume again".into(),
+            });
+        }
+        if state.opened {
+            return Ok(());
+        }
+        if !state.scanned {
+            let vetted = self.vet(state)?;
+            // The vet wrote nothing, so a refusal leaves the volume as it was.
+            if vetted.repair {
+                state.poisoned = true;
+                self.repair(state, &vetted.scan)?;
+                state.poisoned = false;
+            }
+            state.files = vetted.scan.files;
+            state.folders = vetted.scan.folders;
+            state.unique = state.unique.max(vetted.scan.max_unique.saturating_add(1));
+            state.scanned = true;
+        }
+        state.poisoned = true;
+        state.lvid.set_type(true);
+        state.lvid.stamp();
+        state.lvid.write(&*self.target)?;
+        state.poisoned = false;
+        state.opened = true;
+        Ok(())
+    }
+
+    /// After an operation: flush the bitmaps, write the counts, close.
+    pub(super) fn finish(&self, state: &mut State) -> Result<()> {
+        if !state.opened {
+            return Ok(());
+        }
+        state.poisoned = true;
+        self.write_closed(state)?;
+        state.poisoned = false;
+        Ok(())
     }
 
     /// Rewrites the link count of the entry at `loc`: one descriptor,
@@ -739,6 +845,15 @@ impl UdfWrite {
                 PartMap::Unsupported(_) => "unsupported",
             })
             .collect()
+    }
+}
+
+impl UdfWrite {
+    /// Closes the volume as an operation's end does (tests).
+    #[cfg(test)]
+    pub(super) fn finish_for_test(&self) {
+        let mut state = self.state();
+        self.finish(&mut state).unwrap();
     }
 }
 

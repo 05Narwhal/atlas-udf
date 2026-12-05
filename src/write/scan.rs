@@ -204,12 +204,9 @@ impl Scan {
                     loc.block, entry.strategy
                 ));
             }
-            if entry.ea_len != 0 {
-                scan.unsure = Some(format!(
-                    "the entry at block {} has extended attribute space",
-                    loc.block
-                ));
-            }
+            // Extended attributes kept inside the entry (Windows 1.02 writes 56
+            // bytes of them on every entry) take no blocks of their own, and an
+            // edit of the entry keeps them: only a side ICB would hide blocks.
             scan.links.entry(loc).or_insert((entry.links, 0)).0 = entry.links;
             if entry.kind == NodeKind::Directory {
                 scan.folders = scan.folders.saturating_add(1);
