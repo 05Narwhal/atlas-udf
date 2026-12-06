@@ -12,7 +12,7 @@ use atlas_fs_core::testkit::ops::{self, Op};
 
 use super::mount_writable;
 
-fn fixture(name: &str) -> Vec<u8> {
+pub(super) fn fixture(name: &str) -> Vec<u8> {
     let path = format!("{}/fixtures/{name}.zst", env!("CARGO_MANIFEST_DIR"));
     zstd::decode_all(std::fs::read(path).unwrap().as_slice()).unwrap()
 }
@@ -83,14 +83,6 @@ fn every_standard_operation_leaves_a_clean_volume() {
             if !small(&op, image) {
                 continue;
             }
-            // Renames are not written yet.
-            if op
-                .steps
-                .iter()
-                .any(|s| format!("{s:?}").starts_with("Rename"))
-            {
-                continue;
-            }
             if let Err(e) = run_op(image, &op) {
                 failures.push(format!("{image} / {}: {e}", op.name));
             }
@@ -123,7 +115,18 @@ fn judge(op: &Op, ignore: &[String], image: &[u8]) -> Result<(), String> {
     }
     let before = ops::verify(&volume, &op.before(), true, ignore);
     let after = ops::verify(&volume, &op.after(), true, ignore);
-    if !before.is_empty() && !after.is_empty() {
+    // A cut between the new name and the deletion of the old one leaves a
+    // rename's item under both names: the documented outcome.
+    let mut both = op.before();
+    both.0.extend(op.after().0);
+    if !before.is_empty()
+        && !after.is_empty()
+        && (!op
+            .steps
+            .iter()
+            .any(|s| format!("{s:?}").starts_with("Rename"))
+            || !ops::verify(&volume, &both, true, ignore).is_empty())
+    {
         return Err(format!("neither before ({before:?}) nor after ({after:?})"));
     }
     Ok(())
@@ -133,13 +136,7 @@ fn cuts_of(image: &str, block: u64, mode: atlas_fs_core::testkit::CutMode) -> Ve
     let mut failures = Vec::new();
     for op in ops::standard(block) {
         let op = scaled(op, image);
-        if !small(&op, image)
-            || op.name == "create-large"
-            || op
-                .steps
-                .iter()
-                .any(|s| format!("{s:?}").starts_with("Rename"))
-        {
+        if !small(&op, image) || op.name == "create-large" {
             continue;
         }
         let fresh = Arc::new(MemTarget::new(fixture(image)));
@@ -337,4 +334,88 @@ fn a_refused_operation_leaves_the_volume_usable() {
     w.create_dir(folder, "after the refusals", &Default::default())
         .unwrap();
     assert!(volume.check().unwrap().is_clean());
+}
+
+/// Renames and moves of what Disk Atlas made and of what it did not, on every
+/// volume: names, folders (with their `..` and the link counts), and a
+/// refused move into itself.
+#[test]
+fn renames_and_moves_leave_a_clean_volume() {
+    use atlas_fs_core::fs::{FileSystem, FileSystemWrite};
+    let mut problems = Vec::new();
+    for image in ALL {
+        let target = Arc::new(MemTarget::new(fixture(image)));
+        let volume = mount_writable(target.clone()).unwrap();
+        let d = |len: u64, seed: u64| ops::Data { len, seed };
+        let steps = vec![
+            ops::Step::Folder("one".into()),
+            ops::Step::Folder("two".into()),
+            ops::Step::Folder("one/inner".into()),
+            ops::Step::Create("one/inner/f.bin".into(), d(5000, 1)),
+            ops::Step::Create("one/g.txt".into(), d(10, 2)),
+            // A folder renamed in place, a folder moved, a file moved out of
+            // it, a file renamed to a longer name, a name reused.
+            ops::Step::Rename("one".into(), "uno".into()),
+            ops::Step::Rename("uno/inner".into(), "two/inner moved".into()),
+            ops::Step::Rename(
+                "uno/g.txt".into(),
+                "a much longer name than before for the same file.txt".into(),
+            ),
+            ops::Step::Rename("two/inner moved/f.bin".into(), "uno/f.bin".into()),
+            ops::Step::Remove("two/inner moved".into()),
+            ops::Step::Rename("two".into(), "uno/two".into()),
+        ];
+        let op = Op {
+            name: "renames",
+            setup: vec![],
+            steps,
+            heavy: false,
+        };
+        if let Err(e) = op.run(&volume) {
+            problems.push(format!("{image}: {e}"));
+            continue;
+        }
+        let report = volume.check().unwrap();
+        if !report.is_clean() {
+            problems.push(format!("{image}: check {:?}", report.problems));
+        }
+        // Into itself: refused, and the volume stays usable.
+        let uno = ops::find(&volume, "uno").unwrap();
+        let two = ops::find(&volume, "uno/two").unwrap();
+        if volume.writer().unwrap().rename(uno, two, "loop").is_ok() {
+            problems.push(format!("{image}: a folder moved into itself"));
+        }
+        // A name that is there already.
+        if volume
+            .writer()
+            .unwrap()
+            .rename(two, volume.root(), "uno")
+            .is_ok()
+        {
+            problems.push(format!("{image}: a rename over a name"));
+        }
+        let ignore =
+            ops::top_names(&mount_writable(Arc::new(MemTarget::new(fixture(image)))).unwrap())
+                .unwrap();
+        let again = mount_writable(Arc::new(MemTarget::new(target.snapshot()))).unwrap();
+        let diffs = ops::verify(&again, &op.after(), true, &ignore);
+        if !diffs.is_empty() {
+            problems.push(format!("{image}: read back {diffs:?}"));
+        }
+        let report = again.check().unwrap();
+        if !report.is_clean() {
+            problems.push(format!(
+                "{image}: check after remount {:?}",
+                report.problems
+            ));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "{}",
+        problems.join(
+            "
+"
+        )
+    );
 }

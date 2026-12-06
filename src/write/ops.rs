@@ -278,11 +278,21 @@ impl UdfWrite {
             ea_at.saturating_add(4),
             &u32::try_from(tail.len()).unwrap_or(0).to_le_bytes(),
         );
+        // An FE has the information length at 56 and the blocks recorded at
+        // 64; an EFE also has the object size at 64 and the blocks at 72.
+        let (lbr_at, extended) = if header == 176 {
+            (64, false)
+        } else {
+            (72, true)
+        };
         if let Some(size) = edit.size {
             put(&mut buf, 56, &size.to_le_bytes());
+            if extended {
+                put(&mut buf, 64, &size.to_le_bytes());
+            }
         }
         if let Some(lbr) = edit.lbr {
-            put(&mut buf, 64, &lbr.to_le_bytes());
+            put(&mut buf, lbr_at, &lbr.to_le_bytes());
         }
         if let Some(links) = edit.links {
             put(&mut buf, 48, &links.to_le_bytes());
@@ -302,7 +312,16 @@ impl UdfWrite {
         self.target.write_at(disk, first)
     }
 
-    /// A new file entry (an FE) at `loc`.
+    /// Does the volume write extended entries (the root folder's kind)?
+    fn uses_efe(&self) -> bool {
+        self.fs
+            .inner
+            .entry(self.fs.root)
+            .is_ok_and(|entry| entry.extended)
+    }
+
+    /// A new file entry at `loc`: an EFE when the volume's own are, else an FE.
+    /// `created` and `modified` are the caller's dates, or now.
     #[allow(clippy::too_many_arguments)]
     fn build_entry(
         &self,
@@ -315,16 +334,26 @@ impl UdfWrite {
         unique: u64,
         form: AdForm,
         area: &[u8],
+        times: &NewTimes,
     ) -> Result<Vec<u8>> {
         let bs = usize::try_from(self.bs()).unwrap_or(2048);
-        let used = 176usize.saturating_add(area.len());
+        let extended = self.uses_efe();
+        // Offsets of the two layouts: (header, access time, modified, created
+        // (EFE only), attribute time, checkpoint, implementation id, unique ID,
+        // extended attribute length).
+        let header = if extended { 216usize } else { 176 };
+        let used = header.saturating_add(area.len());
         if used > self.tss().min(bs) {
             return Err(Error::unsupported(
                 "an entry whose descriptor spans more than one sector",
             ));
         }
         let mut buf = vec![0u8; bs];
-        tag::begin(&mut buf, TAG_FE, le16(template, 2).unwrap_or(2));
+        tag::begin(
+            &mut buf,
+            if extended { crate::TAG_EFE } else { TAG_FE },
+            le16(template, 2).unwrap_or(2),
+        );
         put(&mut buf, 6, template.get(6..8).unwrap_or(&[0, 0]));
         put(&mut buf, 20, &4u16.to_le_bytes()); // strategy 4
         put(&mut buf, 24, &1u16.to_le_bytes()); // one entry
@@ -337,25 +366,45 @@ impl UdfWrite {
         put(&mut buf, 34, &code.to_le_bytes());
         put(&mut buf, 36, &u32::MAX.to_le_bytes()); // uid
         put(&mut buf, 40, &u32::MAX.to_le_bytes()); // gid
-        let perm: u32 = if file_type == 4 { 0x14A5 } else { 0x1425 };
+        // The permissions Linux's own driver gives: rw-r--r-- and rwxr-xr-x.
+        let perm: u32 = if file_type == 4 { 0x7CA5 } else { 0x7884 };
         put(&mut buf, 44, &perm.to_le_bytes());
         put(&mut buf, 48, &links.to_le_bytes());
         put(&mut buf, 56, &size.to_le_bytes());
-        put(&mut buf, 64, &lbr.to_le_bytes());
         let now = timestamp_now();
-        for at in [72usize, 84, 96] {
-            put(&mut buf, at, &now);
+        let modified = super::mount::timestamp_of(times.modified);
+        if extended {
+            put(&mut buf, 64, &size.to_le_bytes()); // object size
+            put(&mut buf, 72, &lbr.to_le_bytes());
+            put(&mut buf, 80, &now);
+            put(&mut buf, 92, &modified);
+            put(&mut buf, 104, &super::mount::timestamp_of(times.created));
+            put(&mut buf, 116, &now);
+            put(&mut buf, 128, &1u32.to_le_bytes()); // checkpoint
+            put(&mut buf, 168, &[0]);
+            put(&mut buf, 169, b"*Disk Atlas");
+            put(&mut buf, 200, &unique.to_le_bytes());
+            put(
+                &mut buf,
+                212,
+                &u32::try_from(area.len()).unwrap_or(0).to_le_bytes(),
+            );
+        } else {
+            put(&mut buf, 64, &lbr.to_le_bytes());
+            put(&mut buf, 72, &now);
+            put(&mut buf, 84, &modified);
+            put(&mut buf, 96, &now);
+            put(&mut buf, 108, &1u32.to_le_bytes()); // checkpoint
+            put(&mut buf, 128, &[0]);
+            put(&mut buf, 129, b"*Disk Atlas");
+            put(&mut buf, 160, &unique.to_le_bytes());
+            put(
+                &mut buf,
+                172,
+                &u32::try_from(area.len()).unwrap_or(0).to_le_bytes(),
+            );
         }
-        put(&mut buf, 108, &1u32.to_le_bytes()); // checkpoint
-        put(&mut buf, 128, &[0]);
-        put(&mut buf, 129, b"*Disk Atlas");
-        put(&mut buf, 160, &unique.to_le_bytes());
-        put(
-            &mut buf,
-            172,
-            &u32::try_from(area.len()).unwrap_or(0).to_le_bytes(),
-        );
-        put(&mut buf, 176, area);
+        put(&mut buf, header, area);
         if let Some(desc) = buf.get_mut(..used) {
             tag::seal(desc, loc.block);
         }
@@ -663,27 +712,25 @@ impl UdfWrite {
             .iter()
             .map(|r| u64::from(r.blocks).saturating_mul(self.bs()))
             .sum();
-        // Where the record goes: keep every record inside one sector, padding
-        // with a deleted record when it would cross a boundary.
+        // Where the record goes: its 38-byte head (the part a later write
+        // changes: the deleted flag, the parent's pointer, the checksum and
+        // the CRC) must lie in one sector, so one sector write replaces it. A
+        // minimal deleted record before it moves it to the next sector when the
+        // head would cross (the record itself may run on: no folder entry may
+        // be longer than a block, and this one is not).
         let mut pos = usize::try_from(entry.size).unwrap_or(usize::MAX);
         let mut staged: Vec<u8> = Vec::new();
         let in_sec = pos.checked_rem(sec).unwrap_or(0);
-        if in_sec.saturating_add(fid.len()) > sec {
-            let gap = sec.saturating_sub(in_sec);
-            let pad_len = if gap >= 40 {
-                gap
-            } else {
-                gap.saturating_add(sec)
-            };
+        if in_sec.saturating_add(38) > sec {
             let mut pad = self.build_fid(
                 &self.template()?,
                 &[],
                 0x04,
                 Loc { part: 0, block: 0 },
                 0,
-                pad_len.saturating_sub(38),
+                0,
             );
-            pad.truncate(pad_len);
+            pad.truncate(40);
             staged.extend_from_slice(&pad);
         }
         staged.extend_from_slice(&fid);
@@ -848,7 +895,7 @@ impl UdfWrite {
         Ok(())
     }
 
-    fn create_dir_body(&self, parent: NodeId, name: &str, _times: &NewTimes) -> Result<NodeId> {
+    fn create_dir_body(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
         self.do_check_name(parent, name)?;
         let folder = self.folder_loc(parent)?;
         let mut guard = self.state();
@@ -875,6 +922,7 @@ impl UdfWrite {
             unique,
             AdForm::Embedded,
             &up,
+            times,
         )?;
         self.flush_space(state)?;
         self.write_at_loc(loc.part, loc.block, &entry)?;
@@ -985,7 +1033,7 @@ impl UdfWrite {
         name: &str,
         data: &mut dyn Read,
         len: u64,
-        _times: &NewTimes,
+        times: &NewTimes,
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<NodeId> {
         self.do_check_name(parent, name)?;
@@ -996,8 +1044,9 @@ impl UdfWrite {
         let (data_part, home) = self.homes(state)?;
         let template = self.template()?;
         let bs = self.bs();
+        let header = if self.uses_efe() { 216u64 } else { 176 };
         let embed =
-            176u64.saturating_add(len) <= self.tss().min(usize::try_from(bs).unwrap_or(512)) as u64;
+            header.saturating_add(len) <= self.tss().min(usize::try_from(bs).unwrap_or(512)) as u64;
         let entry_run = self.alloc_entry(state, home)?;
         let loc = Loc {
             part: entry_run.part,
@@ -1036,7 +1085,7 @@ impl UdfWrite {
             return Err(e);
         }
         let lbr = runs.iter().map(|r| u64::from(r.blocks)).sum();
-        let entry = self.build_entry(&template, loc, 5, 1, len, lbr, unique, form, &area)?;
+        let entry = self.build_entry(&template, loc, 5, 1, len, lbr, unique, form, &area, times)?;
         self.write_at_loc(loc.part, loc.block, &entry)?;
         self.target.flush()?;
         let fid = self.build_fid(
@@ -1077,6 +1126,71 @@ impl UdfWrite {
             blocks: 1,
         }));
         Ok(out)
+    }
+
+    /// Replaces the name record at `pos` of a folder with `rec` (the same
+    /// length, sealed), in one sector write, or in the entry for an embedded
+    /// folder; `links` is the folder's new link count if it changes.
+    fn replace_record(
+        &self,
+        folder: Loc,
+        folder_entry: &Entry,
+        pos: usize,
+        rec: &[u8],
+        links: Option<u16>,
+    ) -> Result<()> {
+        if folder_entry.form == AdForm::Embedded {
+            let mut area = folder_entry.area.clone();
+            if let Some(dest) = area.get_mut(pos..pos.saturating_add(rec.len())) {
+                dest.copy_from_slice(rec);
+            }
+            self.rewrite_entry(
+                folder,
+                &Edit {
+                    content: Some((AdForm::Embedded, area)),
+                    links,
+                    ..Edit::default()
+                },
+            )?;
+        } else {
+            // The record lies in one sector (ours do); one write replaces it.
+            let (list, _) = extents(&self.fs.inner, folder_entry)?;
+            let mut base = 0u64;
+            let mut disk = None;
+            for (part, block, len) in list {
+                if (pos as u64) < base.saturating_add(len) {
+                    let within = (pos as u64).saturating_sub(base);
+                    let blk = block.saturating_add(
+                        u32::try_from(within.checked_div(self.bs()).unwrap_or(0)).unwrap_or(0),
+                    );
+                    let first = self.fs.inner.resolve(part, blk, 1)?;
+                    disk = first.first().map(|p| {
+                        p.0.saturating_add(within.checked_rem(self.bs()).unwrap_or(0))
+                    });
+                    break;
+                }
+                base = base.saturating_add(len);
+            }
+            let disk =
+                disk.ok_or_else(|| Error::unsupported("a name record outside its folder"))?;
+            let sec = self.tss() as u64;
+            if disk.checked_rem(sec).unwrap_or(0).saturating_add(38) > sec {
+                return Err(Error::unsupported("a name record across a sector"));
+            }
+            // Only the head changes (flags, pointer, checksum, CRC).
+            self.target.write_at(disk, rec.get(..38).unwrap_or(rec))?;
+            self.target.flush()?;
+            if links.is_some() {
+                self.rewrite_entry(
+                    folder,
+                    &Edit {
+                        links,
+                        ..Edit::default()
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn remove_body(&self, node: NodeId) -> Result<()> {
@@ -1126,61 +1240,7 @@ impl UdfWrite {
         } else {
             parent_entry.links
         };
-        if parent_entry.form == AdForm::Embedded {
-            let mut area = parent_entry.area.clone();
-            if let Some(dest) = area.get_mut(pos..pos.saturating_add(total)) {
-                dest.copy_from_slice(&rec);
-            }
-            self.rewrite_entry(
-                parent,
-                &Edit {
-                    content: Some((AdForm::Embedded, area)),
-                    links: Some(links),
-                    ..Edit::default()
-                },
-            )?;
-        } else {
-            // The record lies in one sector (ours do); one write replaces it.
-            let (list, _) = extents(&self.fs.inner, &parent_entry)?;
-            let mut base = 0u64;
-            let mut disk = None;
-            for (part, block, len) in list {
-                if (pos as u64) < base.saturating_add(len) {
-                    let within = (pos as u64).saturating_sub(base);
-                    let blk = block.saturating_add(
-                        u32::try_from(within.checked_div(self.bs()).unwrap_or(0)).unwrap_or(0),
-                    );
-                    let first = self.fs.inner.resolve(part, blk, 1)?;
-                    disk = first.first().map(|p| {
-                        p.0.saturating_add(within.checked_rem(self.bs()).unwrap_or(0))
-                    });
-                    break;
-                }
-                base = base.saturating_add(len);
-            }
-            let disk =
-                disk.ok_or_else(|| Error::unsupported("a name record outside its folder"))?;
-            let sec = self.tss() as u64;
-            if disk
-                .checked_rem(sec)
-                .unwrap_or(0)
-                .saturating_add(rec.len() as u64)
-                > sec
-            {
-                return Err(Error::unsupported("a name record across a sector"));
-            }
-            self.target.write_at(disk, &rec)?;
-            self.target.flush()?;
-            if is_dir {
-                self.rewrite_entry(
-                    parent,
-                    &Edit {
-                        links: Some(links),
-                        ..Edit::default()
-                    },
-                )?;
-            }
-        }
+        self.replace_record(parent, &parent_entry, pos, &rec, is_dir.then_some(links))?;
         self.target.flush()?;
         // The last name is gone: the blocks go back.
         let held = self.blocks_of(&entry)?;
@@ -1191,6 +1251,111 @@ impl UdfWrite {
         } else {
             state.files = state.files.saturating_sub(1);
         }
+        self.finish(state)
+    }
+
+    pub(super) fn do_rename(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
+        let result = self.rename_body(node, new_parent, name);
+        self.settle(result)
+    }
+
+    /// Rename and move. The new name is written first (the commit), a moved
+    /// folder's `..` is pointed at its new parent, then the old name is marked
+    /// deleted. A cut between the first and the last leaves the item under
+    /// both names (a link count one too low), which the replay at the next
+    /// write counts and puts right.
+    fn rename_body(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
+        let loc =
+            Loc::from_node(node).ok_or_else(|| Error::unsupported("a node of another volume"))?;
+        self.do_check_name(new_parent, name)?;
+        let to = self.folder_loc(new_parent)?;
+        let mut guard = self.state();
+        let state = &mut *guard;
+        self.begin(state)?;
+        if loc == self.fs.root {
+            return Err(Error::unsupported("the root folder cannot be renamed"));
+        }
+        let inner = &self.fs.inner;
+        let entry = inner.entry(loc)?;
+        let is_dir = entry.kind == NodeKind::Directory;
+        // A folder's count is its name plus its subfolders'; only a file's
+        // says how many names it has.
+        if !is_dir && entry.links > 1 {
+            return Err(Error::unsupported(
+                "a file with several names: rename is by name, which this does not do yet",
+            ));
+        }
+        let from = *state
+            .parents
+            .get(&loc)
+            .ok_or_else(|| Error::unsupported("an entry no folder names"))?;
+        if is_dir {
+            // Not into itself or below itself.
+            let mut at = to;
+            for _ in 0..4096 {
+                if at == loc {
+                    return Err(Error::unsupported("a folder cannot move into itself"));
+                }
+                match state.parents.get(&at) {
+                    Some(&up) => at = up,
+                    None => break,
+                }
+            }
+        }
+        let moved_dir = is_dir && from != to;
+        let template = self.template()?;
+        let fid = self.build_fid(
+            &template,
+            &Self::cs0(name),
+            if is_dir { 0x02 } else { 0 },
+            loc,
+            u32::try_from(entry.unique & 0xFFFF_FFFF).unwrap_or(0),
+            0,
+        );
+        let to_links = inner.entry(to)?.links;
+        let to_links = if moved_dir {
+            to_links.saturating_add(1)
+        } else {
+            to_links
+        };
+        self.append_fid(state, to, fid, to_links)?;
+        if moved_dir {
+            // The folder's `..` names its new parent.
+            let (data, records) = self.folder_records(&entry)?;
+            if let Some(&(pos, total, _, _)) = records.iter().find(|r| r.2 & 0x08 != 0) {
+                let mut rec = data
+                    .get(pos..pos.saturating_add(total))
+                    .ok_or_else(|| Error::unsupported("a name record"))?
+                    .to_vec();
+                put(&mut rec, 24, &to.block.to_le_bytes());
+                put(&mut rec, 28, &to.part.to_le_bytes());
+                let at_loc = le32(&rec, 12).unwrap_or(0);
+                tag::seal(&mut rec, at_loc);
+                self.replace_record(loc, &entry, pos, &rec, None)?;
+                self.target.flush()?;
+            }
+        }
+        // The old name goes: the first record of the old folder that names it
+        // (the new one, if the folder is the same, was appended after it).
+        let old_folder = inner.entry(from)?;
+        let (data, records) = self.folder_records(&old_folder)?;
+        let &(pos, total, _, _) = records
+            .iter()
+            .find(|r| r.3 == loc && r.2 & 0x08 == 0)
+            .ok_or_else(|| Error::unsupported("a name that is not in its folder"))?;
+        let mut rec = data
+            .get(pos..pos.saturating_add(total))
+            .ok_or_else(|| Error::unsupported("a name record"))?
+            .to_vec();
+        let at_loc = le32(&rec, 12).unwrap_or(0);
+        if let Some(f) = rec.get_mut(18) {
+            *f |= 0x04;
+        }
+        tag::seal(&mut rec, at_loc);
+        let from_links = moved_dir.then(|| old_folder.links.saturating_sub(1));
+        self.replace_record(from, &old_folder, pos, &rec, from_links)?;
+        self.target.flush()?;
+        state.parents.insert(loc, to);
         self.finish(state)
     }
 

@@ -17,7 +17,7 @@ fn fixture(name: &str) -> Vec<u8> {
     zstd::decode_all(packed.as_slice()).unwrap()
 }
 
-const IMAGES: [&str; 9] = [
+pub(super) const IMAGES: [&str; 9] = [
     "hd102-512.img",
     "hd102-2048.img",
     "hd201-512.img",

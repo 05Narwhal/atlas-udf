@@ -37,3 +37,5 @@ pub use mount::{UdfWrite, mount_writable};
 mod tests;
 #[cfg(test)]
 mod tests_ops;
+#[cfg(test)]
+mod tests_outside;

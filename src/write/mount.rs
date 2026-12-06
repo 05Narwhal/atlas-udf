@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
-    Allowed, CheckReport, DirStream, Extent, FileSystem, FileSystemWrite, Metadata, NewTimes,
-    NodeId, ProblemKind, Stream, VolumeInfo, WriteSupport,
+    CheckReport, DirStream, Extent, FileSystem, FileSystemWrite, Metadata, NewTimes, NodeId,
+    ProblemKind, Stream, VolumeInfo, WriteSupport,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 
@@ -192,9 +192,23 @@ impl Lvid {
 pub(super) fn timestamp_now() -> [u8; 12] {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    let rem = secs % 86_400;
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    encode_time(secs)
+}
+
+/// A date the caller gave, or now.
+pub(super) fn timestamp_of(time: Option<atlas_fs_core::fs::Timestamp>) -> [u8; 12] {
+    match time {
+        Some(t) => encode_time(t.unix_nanos().div_euclid(1_000_000_000)),
+        None => timestamp_now(),
+    }
+}
+
+/// An ECMA-167 timestamp (type 1, zone 0 = UTC) for `secs` since 1970.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn encode_time(secs: i64) -> [u8; 12] {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
     // Civil date from days since 1970-01-01.
     let z = days.saturating_add(719_468);
     let era = z.div_euclid(146_097);
@@ -780,9 +794,7 @@ impl FileSystem for UdfWrite {
 
 impl FileSystemWrite for UdfWrite {
     fn write_support(&self, _node: NodeId) -> WriteSupport {
-        let mut support = WriteSupport::all();
-        support.rename = Allowed::No("renaming on UDF is not finished yet".into());
-        support
+        WriteSupport::all()
     }
     fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
         self.do_create_dir(parent, name, times)
@@ -808,8 +820,8 @@ impl FileSystemWrite for UdfWrite {
     ) -> Result<()> {
         self.do_overwrite(node, data, len, progress)
     }
-    fn rename(&self, _: NodeId, _: NodeId, _: &str) -> Result<()> {
-        Err(Error::unsupported("renaming on UDF is not finished yet"))
+    fn rename(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
+        self.do_rename(node, new_parent, name)
     }
     fn remove(&self, node: NodeId) -> Result<()> {
         self.do_remove(node)
