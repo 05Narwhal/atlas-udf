@@ -36,7 +36,7 @@ fn small(op: &Op, name: &str) -> bool {
 /// the 8 MiB volumes about 4 000: the many-files operation is scaled to them
 /// (a metadata partition that cannot grow is a documented limit).
 fn scaled(op: Op, image: &str) -> Op {
-    if op.name == "many-files" && (image == "win250.img" || image.starts_with("hd201")) {
+    if op.name == "many-files" && image != "win201.img" {
         ops::many_files(1500)
     } else {
         op
@@ -172,16 +172,40 @@ fn cuts_of(image: &str, block: u64, mode: atlas_fs_core::testkit::CutMode) -> Ve
     failures
 }
 
-#[test]
-fn every_operation_cut_off_anywhere_recovers() {
+fn all_cuts(image: &str, block: u64) {
     use atlas_fs_core::testkit::CutMode;
     let mut failures = Vec::new();
-    for (image, block) in [("hd201-2048.img", 2048), ("win250.img", 512)] {
-        for mode in [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector] {
-            failures.extend(cuts_of(image, block, mode));
-        }
+    for mode in [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector] {
+        failures.extend(cuts_of(image, block, mode));
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{}",
+        failures.join(
+            "
+"
+        )
+    );
+}
+
+#[test]
+fn cuts_hd201_2048() {
+    all_cuts("hd201-2048.img", 2048);
+}
+
+#[test]
+fn cuts_win250() {
+    all_cuts("win250.img", 512);
+}
+
+#[test]
+fn cuts_hd102_512() {
+    all_cuts("hd102-512.img", 512);
+}
+
+#[test]
+fn cuts_win102() {
+    all_cuts("win102.img", 2048);
 }
 
 const ALL: [&str; 9] = [
