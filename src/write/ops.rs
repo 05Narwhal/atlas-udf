@@ -102,7 +102,7 @@ impl UdfWrite {
             return Err(Error::NoSpace {
                 needed: u64::from(want),
                 free: 0,
-                what: "volume full",
+                what: self.full_reason(state, part),
             });
         };
         let len = len.min(want);
@@ -117,13 +117,24 @@ impl UdfWrite {
     }
 
     /// Takes one block from the far end of the partition.
+    /// What a full partition is called: a Windows volume's metadata partition
+    /// is a fixed size (Julian, 2026-12-06: refuse, do not grow it).
+    fn full_reason(&self, state: &State, part: u16) -> &'static str {
+        let _ = state;
+        if self.fs.inner.is_metadata(part) {
+            "metadata partition full"
+        } else {
+            "volume full"
+        }
+    }
+
     fn alloc_entry(&self, state: &mut State, part: u16) -> Result<Run> {
         let map = Self::map_of(state, part)?;
         let Some(block) = map.last_free() else {
             return Err(Error::NoSpace {
                 needed: 1,
                 free: 0,
-                what: "volume full",
+                what: self.full_reason(state, part),
             });
         };
         map.set(block, false);
@@ -741,13 +752,10 @@ impl UdfWrite {
             let goal = runs.last().map_or(0, |r| r.block.saturating_add(r.blocks));
             let long = runs.iter().any(|r| r.part != folder.part) || last_part != folder.part;
             let room = self.max_ads(long).saturating_sub(runs.len());
-            // Grow by what the folder already holds (up to 64 blocks) so the
-            // extents stay few; fall back to what is needed when space is short.
-            let held: u64 = runs.iter().map(|r| u64::from(r.blocks)).sum();
-            let grow = need.max(held.min(64));
-            let got = self
-                .alloc_runs(state, last_part, grow, room.max(1), goal)
-                .or_else(|_| self.alloc_runs(state, last_part, need, room.max(1), goal))?;
+            // Exactly what is needed, next to the last extent when it is free:
+            // every block is accounted for by the extents, which add up to the
+            // folder's length (the extents stay few by merging).
+            let got = self.alloc_runs(state, last_part, need, room.max(1), goal)?;
             // The first new run joins the last extent when it is next to it.
             let mut out = Vec::new();
             for run in got {
@@ -833,15 +841,13 @@ impl UdfWrite {
         self.flush_space(state)?;
         let size = entry.size.saturating_add(staged.len() as u64);
         let blocks: u64 = runs.iter().map(|r| u64::from(r.blocks)).sum();
-        let form = if runs.iter().any(|r| r.part != folder.part) {
-            AdForm::Long
-        } else {
-            AdForm::Short
-        };
+        // The extents add up to the folder's length (the last one is as long
+        // as what is in use), as Windows writes them and chkdsk checks.
+        let (form, area) = self.encode_ads(folder.part, &runs, size);
         self.rewrite_entry(
             folder,
             &Edit {
-                content: Some((form, ads_with_full_lengths(&runs, &form, self.bs()))),
+                content: Some((form, area)),
                 size: Some(size),
                 lbr: Some(blocks),
                 links: Some(links),
@@ -849,23 +855,6 @@ impl UdfWrite {
         )?;
         Ok(())
     }
-}
-
-/// Allocation descriptors for whole runs (a folder's extents are recorded in
-/// full blocks).
-fn ads_with_full_lengths(runs: &[Run], form: &AdForm, bs: u64) -> Vec<u8> {
-    let long = *form == AdForm::Long;
-    let mut out = Vec::new();
-    for run in runs {
-        let len = u64::from(run.blocks).saturating_mul(bs);
-        out.extend_from_slice(&u32::try_from(len).unwrap_or(0).to_le_bytes());
-        out.extend_from_slice(&run.block.to_le_bytes());
-        if long {
-            out.extend_from_slice(&run.part.to_le_bytes());
-            out.extend_from_slice(&[0u8; 6]);
-        }
-    }
-    out
 }
 
 impl UdfWrite {
@@ -901,6 +890,7 @@ impl UdfWrite {
         let mut guard = self.state();
         let state = &mut *guard;
         self.begin(state)?;
+        self.require_live(state, folder)?;
         let (_, home) = self.homes(state)?;
         let template = self.template()?;
         let run = self.alloc_entry(state, home)?;
@@ -1041,6 +1031,7 @@ impl UdfWrite {
         let mut guard = self.state();
         let state = &mut *guard;
         self.begin(state)?;
+        self.require_live(state, folder)?;
         let (data_part, home) = self.homes(state)?;
         let template = self.template()?;
         let bs = self.bs();
@@ -1254,6 +1245,18 @@ impl UdfWrite {
         self.finish(state)
     }
 
+    /// An item nothing names any more (removed, or never in this volume) is
+    /// not worked on: its blocks are free, and a write into it would leak.
+    fn require_live(&self, state: &State, loc: Loc) -> Result<()> {
+        if loc == self.fs.root || state.parents.contains_key(&loc) {
+            Ok(())
+        } else {
+            Err(Error::unsupported(
+                "an item that is not in the volume any more",
+            ))
+        }
+    }
+
     pub(super) fn do_rename(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
         let result = self.rename_body(node, new_parent, name);
         self.settle(result)
@@ -1275,6 +1278,7 @@ impl UdfWrite {
         if loc == self.fs.root {
             return Err(Error::unsupported("the root folder cannot be renamed"));
         }
+        self.require_live(state, to)?;
         let inner = &self.fs.inner;
         let entry = inner.entry(loc)?;
         let is_dir = entry.kind == NodeKind::Directory;
@@ -1371,6 +1375,7 @@ impl UdfWrite {
         let mut guard = self.state();
         let state = &mut *guard;
         self.begin(state)?;
+        self.require_live(state, loc)?;
         let entry = self.fs.inner.entry(loc)?;
         if entry.kind != NodeKind::File {
             return Err(Error::unsupported("only a file's data is replaced"));

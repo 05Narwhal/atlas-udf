@@ -26,7 +26,13 @@ fn outside_images() {
     for image in super::tests::IMAGES {
         let name = image.trim_end_matches(".img");
         let d = |len: u64, seed: u64| Data { len, seed };
-        let target = Arc::new(MemTarget::new(fixture(image)));
+        // The Windows volumes are packed without their tail (the last
+        // anchors): the outside checkers get the whole partition when it is
+        // given in `ATLAS_UDF_OUTSIDE_BASE`.
+        let whole = std::env::var("ATLAS_UDF_OUTSIDE_BASE")
+            .ok()
+            .and_then(|base| std::fs::read(format!("{base}/{image}")).ok());
+        let target = Arc::new(MemTarget::new(whole.unwrap_or_else(|| fixture(image))));
         let bytes = target.snapshot();
         ops::dump(
             &dir,

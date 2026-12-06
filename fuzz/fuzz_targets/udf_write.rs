@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use atlas_fs_core::error::Result;
 use atlas_fs_core::fs::{
-    DirBatch, DirProgress, FileSystem, FileSystemWrite, NewTimes, NodeId, NodeKind,
+    DirBatch, DirProgress, FileSystem, NewTimes, NodeId, NodeKind,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
 use libfuzzer_sys::fuzz_target;
@@ -230,7 +230,6 @@ fuzz_target!(|data: &[u8]| {
     let mut known = vec![(fs.root(), NodeKind::Directory)];
     nodes(&fs, fs.root(), &mut known, 0);
     let mut ops = 0;
-    let mut all_ok = true;
     while input.more() && ops < MAX_OPS {
         ops += 1;
         let kind = input.byte() % 6;
@@ -241,7 +240,7 @@ fuzz_target!(|data: &[u8]| {
             0 => 0,
             1 => 1,
             2 => u64::from(input.byte()) * 37,
-            _ => u64::from(input.word()) * 3,
+            _ => input.word() as u64 * 3,
         };
         let result = match kind {
             0 => w
@@ -257,8 +256,14 @@ fuzz_target!(|data: &[u8]| {
             }
             _ => w.check_name(a, name),
         };
-        all_ok &= result.is_ok();
-        let _ = all_ok;
+        if std::env::var_os("UDF_FUZZ_TRACE").is_some() {
+            eprintln!("op {kind} {name:?} len {len} on {a:?} {ak:?} -> {:?}", result.as_ref().err().map(|e| e.to_string()));
+            if let Ok(r) = w.check() {
+                if !r.is_clean() {
+                    eprintln!("   NOT CLEAN: {:?}", r.problems);
+                }
+            }
+        }
     }
     let report = w.check();
     let _ = w.close();

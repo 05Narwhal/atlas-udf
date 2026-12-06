@@ -75,6 +75,9 @@ impl Marks {
 /// What the walk found.
 pub(super) struct Scan {
     pub files: u32,
+    /// The entries that are not folders: the file count is of names, not of
+    /// entries (a file with two names counts twice, as chkdsk counts).
+    file_entries: Vec<Loc>,
     pub folders: u32,
     pub max_unique: u64,
     pub marks: Marks,
@@ -160,6 +163,7 @@ impl Scan {
     ) -> Self {
         let mut scan = Self {
             files: 0,
+            file_entries: Vec::new(),
             folders: 0,
             max_unique: 0,
             marks: Marks::new(parts),
@@ -214,7 +218,7 @@ impl Scan {
             if entry.kind == NodeKind::Directory {
                 scan.folders = scan.folders.saturating_add(1);
             } else {
-                scan.files = scan.files.saturating_add(1);
+                scan.file_entries.push(loc);
             }
             scan.marks.mark(loc.part, loc.block, 1);
             match extents(inner, &entry) {
@@ -257,6 +261,12 @@ impl Scan {
             };
             scan.walk_folder(&data, loc, &mut seen, &mut todo);
         }
+        let names: u32 = scan
+            .file_entries
+            .iter()
+            .map(|loc| scan.links.get(loc).map_or(0, |l| l.1))
+            .fold(0u32, u32::saturating_add);
+        scan.files = names;
         scan
     }
 

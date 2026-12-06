@@ -443,3 +443,25 @@ fn renames_and_moves_leave_a_clean_volume() {
         )
     );
 }
+
+/// What the fuzzer found: a folder that was removed is not written into (its
+/// blocks are free, the new file would leak).
+#[test]
+fn nothing_is_written_into_a_removed_folder() {
+    use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes};
+    let target = Arc::new(MemTarget::new(fixture("hd201-2048.img")));
+    let volume = mount_writable(target).unwrap();
+    let times = NewTimes::default();
+    let w = volume.writer().unwrap();
+    let folder = w.create_dir(volume.root(), "gone", &times).unwrap();
+    w.remove(folder).unwrap();
+    let mut go = |_: u64| std::ops::ControlFlow::Continue(());
+    assert!(
+        w.create_file(folder, "x", &mut std::io::empty(), 0, &times, &mut go)
+            .is_err()
+    );
+    assert!(w.create_dir(folder, "x", &times).is_err());
+    assert!(w.rename(folder, volume.root(), "again").is_err());
+    let report = volume.check().unwrap();
+    assert!(report.is_clean(), "{:?}", report.problems);
+}
