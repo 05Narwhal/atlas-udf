@@ -1382,7 +1382,8 @@ impl UdfWrite {
         }
         let (data_part, _) = self.homes(state)?;
         let bs = self.bs();
-        let embed = 176u64
+        let header = if entry.extended { 216u64 } else { 176 };
+        let embed = header
             .saturating_add(u64::from(entry.ea_len))
             .saturating_add(len)
             <= self.tss().min(usize::try_from(bs).unwrap_or(512)) as u64;
@@ -1421,7 +1422,14 @@ impl UdfWrite {
             },
         );
         if let Err(e) = swap {
-            state.poisoned = true;
+            if matches!(e, Error::Unsupported(_)) {
+                // Refused before the entry was written: the new blocks go back
+                // and the file is as it was.
+                self.give_back(state, &runs);
+                self.flush_space(state)?;
+            } else {
+                state.poisoned = true;
+            }
             return Err(e);
         }
         self.target.flush()?;

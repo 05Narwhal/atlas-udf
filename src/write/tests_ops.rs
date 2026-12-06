@@ -465,3 +465,115 @@ fn nothing_is_written_into_a_removed_folder() {
     let report = volume.check().unwrap();
     assert!(report.is_clean(), "{:?}", report.problems);
 }
+
+/// What the kernel made inside a folder: a file removed and one overwritten
+/// in `docs`, a file added there, a file moved out and one moved in, on the
+/// four volumes that have `docs`; `check` clean, the others byte-identical.
+#[test]
+fn files_inside_folders_the_writer_did_not_make_can_be_changed() {
+    use atlas_fs_core::fs::FileSystem;
+    let mut problems = Vec::new();
+    for image in [
+        "hd102-512.img",
+        "hd102-2048.img",
+        "hd201-512.img",
+        "hd201-2048.img",
+    ] {
+        let steps: Vec<(&str, Vec<ops::Step>)> = vec![
+            ("remove", vec![ops::Step::Remove("docs/five.bin".into())]),
+            (
+                "overwrite",
+                vec![ops::Step::Overwrite(
+                    "docs/five.bin".into(),
+                    ops::Data { len: 9000, seed: 3 },
+                )],
+            ),
+            (
+                "create-in",
+                vec![ops::Step::Create(
+                    "docs/added with a longer name.bin".into(),
+                    ops::Data { len: 700, seed: 4 },
+                )],
+            ),
+            (
+                "move-out",
+                vec![ops::Step::Rename(
+                    "docs/five.bin".into(),
+                    "moved out.bin".into(),
+                )],
+            ),
+            (
+                "move-in",
+                vec![ops::Step::Rename(
+                    "big.bin".into(),
+                    "docs/big in docs.bin".into(),
+                )],
+            ),
+            (
+                "rename-folder",
+                vec![ops::Step::Rename("docs".into(), "documents".into())],
+            ),
+        ];
+        for (what, list) in steps {
+            let target = Arc::new(MemTarget::new(fixture(image)));
+            let volume = mount_writable(target.clone()).unwrap();
+            let others: Vec<String> = ["hello.txt", "big.bin", "docs/five.bin"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            let before: Vec<(String, Option<Vec<u8>>)> = others
+                .iter()
+                .map(|n| (n.clone(), read_path(&volume, n)))
+                .collect();
+            let op = Op {
+                name: "nested",
+                setup: vec![],
+                steps: list.clone(),
+                heavy: false,
+            };
+            if let Err(e) = op.run(&volume) {
+                problems.push(format!("{image} {what}: {e}"));
+                continue;
+            }
+            let report = volume.check().unwrap();
+            if !report.is_clean() {
+                problems.push(format!("{image} {what}: {:?}", report.problems));
+            }
+            let again = mount_writable(Arc::new(MemTarget::new(target.snapshot()))).unwrap();
+            let touched: Vec<String> = list
+                .iter()
+                .flat_map(|s| match s {
+                    ops::Step::Remove(p) | ops::Step::Overwrite(p, _) => vec![p.clone()],
+                    ops::Step::Rename(a, b) => vec![a.clone(), b.clone()],
+                    _ => vec![],
+                })
+                .collect();
+            for (name, bytes) in &before {
+                if !touched.contains(name)
+                    && what != "rename-folder"
+                    && read_path(&again, name) != *bytes
+                {
+                    problems.push(format!("{image} {what}: {name} changed"));
+                }
+            }
+            let report = again.check().unwrap();
+            if !report.is_clean() {
+                problems.push(format!(
+                    "{image} {what}: after a remount {:?}",
+                    report.problems
+                ));
+            }
+            let _ = volume.root();
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+fn read_path(volume: &super::UdfWrite, path: &str) -> Option<Vec<u8>> {
+    use atlas_fs_core::fs::{FileSystem, Stream};
+    let node = ops::find(volume, path).ok()?;
+    let source = volume.open(node, Stream::Data).ok()?;
+    let mut bytes = vec![0u8; usize::try_from(source.len()).ok()?];
+    atlas_fs_core::io::block::BlockSource::read_at(&*source, 0, &mut bytes).ok()?;
+    Some(bytes)
+}
