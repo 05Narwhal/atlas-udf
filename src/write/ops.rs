@@ -1144,30 +1144,7 @@ impl UdfWrite {
                 },
             )?;
         } else {
-            // The record lies in one sector (ours do); one write replaces it.
-            let (list, _) = extents(&self.fs.inner, folder_entry)?;
-            let mut base = 0u64;
-            let mut disk = None;
-            for (part, block, len) in list {
-                if (pos as u64) < base.saturating_add(len) {
-                    let within = (pos as u64).saturating_sub(base);
-                    let blk = block.saturating_add(
-                        u32::try_from(within.checked_div(self.bs()).unwrap_or(0)).unwrap_or(0),
-                    );
-                    let first = self.fs.inner.resolve(part, blk, 1)?;
-                    disk = first.first().map(|p| {
-                        p.0.saturating_add(within.checked_rem(self.bs()).unwrap_or(0))
-                    });
-                    break;
-                }
-                base = base.saturating_add(len);
-            }
-            let disk =
-                disk.ok_or_else(|| Error::unsupported("a name record outside its folder"))?;
-            let sec = self.tss() as u64;
-            if disk.checked_rem(sec).unwrap_or(0).saturating_add(38) > sec {
-                return Err(Error::unsupported("a name record across a sector"));
-            }
+            let disk = self.record_disk(folder_entry, pos)?;
             // Only the head changes (flags, pointer, checksum, CRC).
             self.target.write_at(disk, rec.get(..38).unwrap_or(rec))?;
             self.target.flush()?;
@@ -1182,6 +1159,39 @@ impl UdfWrite {
             }
         }
         Ok(())
+    }
+
+    /// Where the name record at `pos` of a folder lies on the medium, if its
+    /// 38-byte head lies in one sector (one write replaces it); a record made
+    /// by another system may start where its head runs over a sector boundary,
+    /// which this refuses: it is asked before anything is written.
+    fn record_disk(&self, folder_entry: &Entry, pos: usize) -> Result<u64> {
+        if folder_entry.form == AdForm::Embedded {
+            return Ok(0);
+        }
+        let (list, _) = extents(&self.fs.inner, folder_entry)?;
+        let mut base = 0u64;
+        let mut disk = None;
+        for (part, block, len) in list {
+            if (pos as u64) < base.saturating_add(len) {
+                let within = (pos as u64).saturating_sub(base);
+                let blk = block.saturating_add(
+                    u32::try_from(within.checked_div(self.bs()).unwrap_or(0)).unwrap_or(0),
+                );
+                let first = self.fs.inner.resolve(part, blk, 1)?;
+                disk = first.first().map(|p| {
+                    p.0.saturating_add(within.checked_rem(self.bs()).unwrap_or(0))
+                });
+                break;
+            }
+            base = base.saturating_add(len);
+        }
+        let disk = disk.ok_or_else(|| Error::unsupported("a name record outside its folder"))?;
+        let sec = self.tss() as u64;
+        if disk.checked_rem(sec).unwrap_or(0).saturating_add(38) > sec {
+            return Err(Error::unsupported("a name record across a sector"));
+        }
+        Ok(disk)
     }
 
     fn remove_body(&self, node: NodeId) -> Result<()> {
@@ -1307,6 +1317,16 @@ impl UdfWrite {
             }
         }
         let moved_dir = is_dir && from != to;
+        // The old name must be deletable before the new one is written.
+        {
+            let old_folder = inner.entry(from)?;
+            let (_, records) = self.folder_records(&old_folder)?;
+            let &(pos, _, _, _) = records
+                .iter()
+                .find(|r| r.3 == loc && r.2 & 0x08 == 0)
+                .ok_or_else(|| Error::unsupported("a name that is not in its folder"))?;
+            self.record_disk(&old_folder, pos)?;
+        }
         let template = self.template()?;
         let fid = self.build_fid(
             &template,
