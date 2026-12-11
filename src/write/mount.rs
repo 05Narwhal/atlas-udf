@@ -821,10 +821,10 @@ impl FileSystemWrite for UdfWrite {
         node: NodeId,
         data: &mut dyn std::io::Read,
         len: u64,
-        _times: &NewTimes,
+        times: &NewTimes,
         progress: &mut dyn FnMut(u64) -> std::ops::ControlFlow<()>,
     ) -> Result<()> {
-        self.do_overwrite(node, data, len, progress)
+        self.do_overwrite(node, data, len, times, progress)
     }
     fn rename(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
         self.do_rename(node, new_parent, name)

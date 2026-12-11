@@ -55,6 +55,10 @@ pub(super) struct Edit {
     pub size: Option<u64>,
     pub lbr: Option<u64>,
     pub links: Option<u16>,
+    /// The modification time to record (`None`: now).
+    pub modified: Option<[u8; 12]>,
+    /// The creation time to record (extended entries only; `None`: kept).
+    pub created: Option<[u8; 12]>,
 }
 
 impl UdfWrite {
@@ -308,9 +312,13 @@ impl UdfWrite {
         if let Some(links) = edit.links {
             put(&mut buf, 48, &links.to_le_bytes());
         }
-        // The modification time moves with the change.
-        let now = timestamp_now();
-        put(&mut buf, if header == 176 { 84 } else { 92 }, &now);
+        // The modification time moves with the change, unless the caller
+        // gives the one to keep (a copy keeps its source's date).
+        let modified = edit.modified.unwrap_or_else(timestamp_now);
+        put(&mut buf, if header == 176 { 84 } else { 92 }, &modified);
+        if let (Some(created), false) = (edit.created, header == 176) {
+            put(&mut buf, 104, &created);
+        }
         if let Some(desc) = buf.get_mut(..used) {
             tag::seal(desc, loc.block);
         }
@@ -321,6 +329,11 @@ impl UdfWrite {
             return Ok(());
         };
         self.target.write_at(disk, first)
+    }
+
+    #[cfg(test)]
+    pub(super) fn uses_efe_for_test(&self) -> bool {
+        self.uses_efe()
     }
 
     /// Does the volume write extended entries (the root folder's kind)?
@@ -704,6 +717,7 @@ impl UdfWrite {
                     size: Some(size),
                     lbr: Some(blocks),
                     links: Some(links),
+                    ..Edit::default()
                 },
             );
         }
@@ -851,6 +865,7 @@ impl UdfWrite {
                 size: Some(size),
                 lbr: Some(blocks),
                 links: Some(links),
+                ..Edit::default()
             },
         )?;
         Ok(())
@@ -990,9 +1005,10 @@ impl UdfWrite {
         node: NodeId,
         data: &mut dyn Read,
         len: u64,
+        times: &NewTimes,
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<()> {
-        let result = self.overwrite_body(node, data, len, progress);
+        let result = self.overwrite_body(node, data, len, times, progress);
         self.settle(result)
     }
 
@@ -1325,14 +1341,18 @@ impl UdfWrite {
             .ok_or(Error::NotFound { node: parent.0 })?;
         let loc =
             Loc::from_node(node).ok_or_else(|| Error::unsupported("a node of another volume"))?;
+        let mut guard = self.state();
+        let state = &mut *guard;
+        // The link count is read after `begin`: a cut rename leaves a file
+        // under two names with its stored count still 1, which the replay
+        // in `begin` puts right.
+        self.begin(state)?;
         let entry = self.fs.inner.entry(loc)?;
         if entry.kind == NodeKind::Directory || entry.links <= 1 {
+            drop(guard);
             return self.remove_body(node);
         }
         // A file with several names: only this record goes.
-        let mut guard = self.state();
-        let state = &mut *guard;
-        self.begin(state)?;
         self.require_live(state, from)?;
         let folder = self.fs.inner.entry(from)?;
         let (data, records) = self.folder_records(&folder)?;
@@ -1511,6 +1531,7 @@ impl UdfWrite {
         node: NodeId,
         data: &mut dyn Read,
         len: u64,
+        times: &NewTimes,
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<()> {
         let loc =
@@ -1561,6 +1582,8 @@ impl UdfWrite {
                 content: Some((form, area)),
                 size: Some(len),
                 lbr: Some(lbr),
+                modified: Some(super::mount::timestamp_of(times.modified)),
+                created: times.created.map(|t| super::mount::timestamp_of(Some(t))),
                 ..Edit::default()
             },
         );

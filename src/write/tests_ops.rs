@@ -833,6 +833,127 @@ fn cuts_of_remove_name() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// `overwrite` records the modification date it is given (a copy keeps its
+/// source's date), and "now" when it is given none; with an extended entry
+/// it records a given creation date too.
+#[test]
+fn overwrite_keeps_the_dates_it_is_given() {
+    use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes, Timestamp};
+    let when = Timestamp::from_unix_nanos(1_234_567_890 * 1_000_000_000);
+    let born = Timestamp::from_unix_nanos(1_000_000_000 * 1_000_000_000);
+    let mut go = |_: u64| std::ops::ControlFlow::Continue(());
+    for (image, _) in VOLUMES {
+        let volume = mount_writable(Arc::new(MemTarget::new(fixture(image)))).unwrap();
+        let root = volume.root();
+        let times = NewTimes::default();
+        let node = volume
+            .create_file(root, "dated.bin", &mut std::io::empty(), 0, &times, &mut go)
+            .unwrap();
+        let data = vec![7u8; 5000];
+        let given = NewTimes {
+            created: Some(born),
+            modified: Some(when),
+        };
+        volume
+            .overwrite(node, &mut data.as_slice(), 5000, &given, &mut go)
+            .unwrap();
+        let meta = volume.metadata(node).unwrap();
+        assert_eq!(meta.modified, Some(when), "{image}: modified");
+        if volume.uses_efe_for_test() {
+            assert_eq!(meta.created, Some(born), "{image}: created");
+        }
+        volume
+            .overwrite(node, &mut data.as_slice(), 10, &times, &mut go)
+            .unwrap();
+        let meta = volume.metadata(node).unwrap();
+        assert_ne!(meta.modified, Some(when), "{image}: none is now");
+        assert!(volume.check().unwrap().is_clean(), "{image}: check");
+    }
+}
+
+/// A cut rename can leave a file under both names with its stored link
+/// count still 1 (the replay that counts them runs on the first write). The
+/// UDF note tells the person to delete the name they do not want: that
+/// `remove_name`, as the first write after the cut, must remove only that
+/// name and keep the file whole under the other.
+#[test]
+fn remove_name_first_after_a_cut_rename_keeps_the_other_name() {
+    use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NodeKind, Stream};
+    use atlas_fs_core::io::block::BlockTarget;
+    use atlas_fs_core::testkit::CutMode;
+    let mut failures = Vec::new();
+    for image in ["hd102-512.img", "hd201-2048.img", "win250.img"] {
+        let base = fixture(image);
+        let probe = mount_writable(Arc::new(MemTarget::new(base.clone()))).unwrap();
+        let root = probe.root();
+        let (node, old) = entries(&probe, root)
+            .into_iter()
+            .find(|(n, _)| {
+                probe
+                    .metadata(*n)
+                    .map(|m| m.kind == NodeKind::File)
+                    .unwrap_or(false)
+                    && names_of_hello(&probe, *n).len() == 1
+            })
+            .expect("a file with one name");
+        let read = |v: &super::UdfWrite| -> Vec<u8> {
+            let s = v.open(node, Stream::Data).unwrap();
+            let mut b = vec![0u8; usize::try_from(s.len()).unwrap()];
+            atlas_fs_core::io::block::BlockSource::read_at(&*s, 0, &mut b).unwrap();
+            b
+        };
+        let want = read(&probe);
+        drop(probe);
+        let mut both = 0;
+        let result = atlas_fs_core::testkit::run_crash_cuts(
+            CutMode::Fail,
+            &mut || base.clone(),
+            &mut |target: Arc<dyn BlockTarget>| {
+                let volume = mount_writable(target)?;
+                let result = volume.rename(node, volume.root(), "renamed.bin");
+                let closed = volume.close();
+                result.and(closed)
+            },
+            &mut |after, bytes: &[u8]| {
+                let target = Arc::new(MemTarget::new(bytes.to_vec()));
+                let volume = mount_writable(target).map_err(|e| e.to_string())?;
+                let root = volume.root();
+                let has = |name: &str| volume.lookup(root, name).ok().flatten() == Some(node);
+                if !(has(&old) && has("renamed.bin")) {
+                    return Ok(());
+                }
+                both += 1;
+                volume
+                    .remove_name(root, &old)
+                    .map_err(|e| format!("remove_name after cut {after}: {e}"))?;
+                let report = volume.check().map_err(|e| e.to_string())?;
+                if !report.is_clean() {
+                    return Err(format!("check: {:?}", report.problems));
+                }
+                if has(&old) || !has("renamed.bin") {
+                    return Err("the wrong name went".into());
+                }
+                if read(&volume) != want {
+                    return Err("the file's bytes changed".into());
+                }
+                Ok(())
+            },
+        );
+        match result {
+            Ok(done) => failures.extend(
+                done.failures
+                    .iter()
+                    .map(|f| format!("{image}: {} (after {})", f.message, f.after)),
+            ),
+            Err(e) => failures.push(format!("{image}: uncut run failed: {e}")),
+        }
+        if both == 0 {
+            failures.push(format!("{image}: no cut left both names"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 fn fixture_hello(image: &str, hello: atlas_fs_core::fs::NodeId) -> Vec<u8> {
     let volume = mount_writable(Arc::new(MemTarget::new(fixture(image)))).unwrap();
     use atlas_fs_core::fs::{FileSystem, Stream};
