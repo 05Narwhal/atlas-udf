@@ -306,7 +306,7 @@ fn truncated_images_fail_cleanly() {
 }
 
 #[test]
-fn virtual_partition_is_named_unsupported() {
+fn virtual_partition_without_a_vat_fails_cleanly() {
     let mut image = build(
         &tree(),
         &Opts {
@@ -323,10 +323,10 @@ fn virtual_partition_is_named_unsupported() {
     seal(&mut body, 6, u32::try_from(at / 2048).unwrap());
     image[at..at + 510].copy_from_slice(&body);
     let Err(err) = mount(Arc::new(MemSource::new(image))) else {
-        panic!("a virtual partition mounted");
+        panic!("a virtual partition without a VAT mounted");
     };
     assert!(
-        matches!(&err, Error::Unsupported(what) if what.contains("virtual")),
+        err.to_string().contains("virtual allocation table"),
         "{err}"
     );
 }

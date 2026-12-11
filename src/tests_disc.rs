@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! Write-once (VAT) and sparable volumes, read (unit X7). The references are
+//! `mkudffs --media-type=cdr|dvdr|bdr|cdrw|dvdrw` images (udftools 2.3);
+//! `vat-*` are cut to end at their VAT, `cdr` and `dvdr` are the whole 64 MiB.
+
+use super::*;
+use atlas_fs_core::fs::DirBatch;
+
+fn fixture(name: &str) -> Vec<u8> {
+    let path = format!("{}/fixtures/{name}.img.zst", env!("CARGO_MANIFEST_DIR"));
+    zstd::decode_all(std::fs::read(path).unwrap().as_slice()).unwrap()
+}
+
+fn names(fs: &Udf, dir: NodeId) -> Vec<(String, NodeId, NodeKind)> {
+    let mut stream = fs.read_dir(dir).unwrap();
+    let mut batch = DirBatch::default();
+    let mut out = Vec::new();
+    loop {
+        batch.clear();
+        let progress = stream.next_batch(&mut batch, 64).unwrap();
+        out.extend(batch.iter().map(|e| (e.name.to_owned(), e.node, e.kind)));
+        if progress == DirProgress::Done {
+            return out;
+        }
+    }
+}
+
+fn vat_of(fs: &Udf) -> Vat {
+    fs.inner
+        .maps
+        .iter()
+        .find_map(|m| match m {
+            PartMap::Virtual { vat, .. } => Some(vat.clone()),
+            _ => None,
+        })
+        .expect("a virtual partition")
+}
+
+/// Reseals the tag at `at`, keeping its identifier and CRC length.
+fn reseal(image: &mut [u8], at: usize, location: u32) {
+    let crc_len = usize::from(u16::from_le_bytes([image[at + 10], image[at + 11]]));
+    let crc = crc16(&image[at + 16..at + 16 + crc_len]);
+    image[at + 8..at + 10].copy_from_slice(&crc.to_le_bytes());
+    image[at + 12..at + 16].copy_from_slice(&location.to_le_bytes());
+    let sum = image[at..at + 16]
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 4)
+        .fold(0u8, |a, (_, b)| a.wrapping_add(*b));
+    image[at + 4] = sum;
+}
+
+const PART: usize = 257;
+const BS: usize = 2048;
+
+#[test]
+fn write_once_discs_open_at_their_vat() {
+    // (fixture, VAT block in the physical partition, 1.50 form)
+    for (name, icb, old) in [
+        ("vat-cdr-1.50", 42, true),
+        ("vat-cdr-2.00", 42, false),
+        ("vat-cdr", 42, false),
+        ("vat-dvdr", 15, false),
+        ("vat-bdr", 31, false),
+        ("vat-bdr-2.60", 31, false),
+        // The whole 64 MiB: the VAT is found below the unrecorded tail.
+        ("cdr", 42, false),
+        ("dvdr", 15, false),
+    ] {
+        let fs = mount(Arc::new(MemSource::new(fixture(name))))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let vat = vat_of(&fs);
+        assert_eq!((vat.icb, vat.old), (icb, old), "{name}");
+        assert_eq!(vat.table, vec![0, 1], "{name}");
+        assert!(names(&fs, fs.root()).is_empty(), "{name}");
+        assert_eq!(fs.metadata(fs.root()).unwrap().kind, NodeKind::Directory);
+    }
+}
+
+#[test]
+fn the_last_recorded_sector_is_where_the_search_starts() {
+    let mut image = fixture("vat-cdr");
+    image.resize(image.len() + 100 * BS, 0);
+    let source: Arc<dyn BlockSource> = Arc::new(MemSource::new(image));
+    assert_eq!(
+        vat_of(&mount_recorded(source.clone(), 299).unwrap()).icb,
+        42
+    );
+    assert_eq!(vat_of(&mount(source).unwrap()).icb, 42);
+}
+
+/// A newer VAT after the first wins; a torn one after it is passed over, so a
+/// cut write opens at the last whole VAT.
+#[test]
+fn a_cut_after_a_vat_opens_at_the_last_whole_one() {
+    let mut image = fixture("vat-cdr");
+    let vat = 299 * BS;
+    let copy = image[vat..vat + BS].to_vec();
+    // A second VAT at sector 300 (block 43), then a torn one at 301.
+    image.extend_from_slice(&copy);
+    reseal(&mut image, 300 * BS, 43);
+    image.extend_from_slice(&copy);
+    reseal(&mut image, 301 * BS, 44);
+    image[301 * BS + 300] ^= 0xFF;
+    // And data that is no descriptor at all.
+    image.extend(std::iter::repeat_n(0xA5u8, 3 * BS));
+    let fs = mount(Arc::new(MemSource::new(image))).unwrap();
+    assert_eq!(vat_of(&fs).icb, 43);
+    assert!(names(&fs, fs.root()).is_empty());
+}
+
+#[test]
+fn hostile_vats_fail_cleanly() {
+    let base = fixture("vat-cdr");
+    let vat = 299 * BS;
+    // The EFE's embedded data starts at 216; the header length is its first
+    // two bytes, the entries follow the 152-byte header.
+    let data = vat + 216;
+    let cases: [(&str, usize, &[u8]); 4] = [
+        (
+            "header length beyond the data",
+            data,
+            &0xFFFFu16.to_le_bytes(),
+        ),
+        ("header length too short", data, &8u16.to_le_bytes()),
+        (
+            "entry beyond the partition",
+            data + 152 + 4,
+            &0x7FFF_FFF0u32.to_le_bytes(),
+        ),
+        (
+            "file set descriptor unmapped",
+            data + 152,
+            &u32::MAX.to_le_bytes(),
+        ),
+    ];
+    for (what, at, bytes) in cases {
+        let mut image = base.clone();
+        image[at..at + bytes.len()].copy_from_slice(bytes);
+        reseal(&mut image, vat, 42);
+        let fs = mount(Arc::new(MemSource::new(image)));
+        assert!(fs.is_err(), "{what}: mounted");
+    }
+    // A VAT whose tag lies about its place is not a VAT.
+    let mut image = base.clone();
+    reseal(&mut image, vat, 41);
+    assert!(mount(Arc::new(MemSource::new(image))).is_err());
+    // Nothing recorded after the partition's start.
+    let cut = base[..(PART + 1) * BS].to_vec();
+    assert!(mount(Arc::new(MemSource::new(cut))).is_err());
+}
+
+#[test]
+fn sparable_discs_read() {
+    // The cdrw image holds what the kernel wrote through a read-write mount.
+    let fs = mount(Arc::new(MemSource::new(fixture("cdrw")))).unwrap();
+    let root = names(&fs, fs.root());
+    let mut top: Vec<&str> = root.iter().map(|(n, ..)| n.as_str()).collect();
+    top.sort_unstable();
+    assert_eq!(top, ["a.bin", "dir", "ünï-Ω.txt"]);
+    let dir = root.iter().find(|(n, ..)| n == "dir").unwrap().1;
+    let hello = fs.lookup(dir, "hello.txt").unwrap().unwrap();
+    assert!(!fs.open(hello, Stream::Data).unwrap().is_empty());
+    // dvdrw: every file in the root opens and reads to its end.
+    let fs = mount(Arc::new(MemSource::new(fixture("dvdrw")))).unwrap();
+    for (name, node, kind) in names(&fs, fs.root()) {
+        if kind == NodeKind::File {
+            let src = fs.open(node, Stream::Data).unwrap();
+            let mut b = vec![0u8; usize::try_from(src.len()).unwrap()];
+            src.read_at(0, &mut b)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+}
+
+/// The sparing table's entry `index` of every copy at `tables` set to
+/// `original` -> `mapped` (sectors), each copy resealed.
+fn remap(image: &mut [u8], tables: &[usize], index: usize, original: u32, mapped: u32) {
+    for &t in tables {
+        let at = t * BS + 56 + index * 8;
+        image[at..at + 4].copy_from_slice(&original.to_le_bytes());
+        image[at + 4..at + 8].copy_from_slice(&mapped.to_le_bytes());
+        reseal(image, t * BS, u32::try_from(t).unwrap());
+    }
+}
+
+/// Measured: packets of 32 sectors, tables at 160 and 32736, the first
+/// spare packet at 288. A remapped packet is read from its spare; the
+/// original sectors are not read at all.
+#[test]
+fn a_remapped_packet_is_read_from_its_spare() {
+    let image = fixture("cdrw");
+    let fs = mount(Arc::new(MemSource::new(image.clone()))).unwrap();
+    let a = fs.lookup(fs.root(), "a.bin").unwrap().unwrap();
+    let want = {
+        let src = fs.open(a, Stream::Data).unwrap();
+        let mut b = vec![0u8; usize::try_from(src.len()).unwrap()];
+        src.read_at(0, &mut b).unwrap();
+        b
+    };
+    let first = fs.extents(a, Stream::Data).unwrap()[0].offset;
+    let sector = usize::try_from(first).unwrap() / BS;
+    let packet = sector - sector % 32;
+    let mut moved = image.clone();
+    moved.copy_within(packet * BS..(packet + 32) * BS, 288 * BS);
+    moved[packet * BS..(packet + 32) * BS].fill(0);
+    let read = |img: Vec<u8>| -> Option<Vec<u8>> {
+        let fs = mount(Arc::new(MemSource::new(img))).ok()?;
+        let a = fs.lookup(fs.root(), "a.bin").ok()??;
+        let src = fs.open(a, Stream::Data).ok()?;
+        let mut b = vec![0u8; usize::try_from(src.len()).ok()?];
+        src.read_at(0, &mut b).ok()?;
+        Some(b)
+    };
+    // Control: without the table entry the zeroed packet is what is read.
+    assert_ne!(read(moved.clone()).as_ref(), Some(&want));
+    let mut fixed = moved;
+    remap(
+        &mut fixed,
+        &[160, 32736],
+        0,
+        u32::try_from(packet).unwrap(),
+        288,
+    );
+    assert_eq!(read(fixed).as_ref(), Some(&want));
+}
+
+#[test]
+fn hostile_sparing_tables_fail_cleanly() {
+    let base = fixture("cdrw");
+    // The first copy torn: the second is used.
+    let mut image = base.clone();
+    image[160 * BS + 60] ^= 0xFF;
+    assert!(mount(Arc::new(MemSource::new(image.clone()))).is_ok());
+    // Both torn: refused.
+    image[32736 * BS + 60] ^= 0xFF;
+    let err = mount(Arc::new(MemSource::new(image))).err().unwrap();
+    assert!(err.to_string().contains("sparing table"), "{err}");
+    // A mapped sector beyond the volume, and an entry count beyond the
+    // table: both copies refused.
+    for (at, bytes) in [
+        (56 + 4, &0x7FFF_FF00u32.to_le_bytes()[..]),
+        (48, &0xFFFFu16.to_le_bytes()[..]),
+    ] {
+        let mut image = base.clone();
+        for t in [160usize, 32736] {
+            image[t * BS + at..t * BS + at + bytes.len()].copy_from_slice(bytes);
+            if at == 60 {
+                image[t * BS + 56..t * BS + 60].copy_from_slice(&5000u32.to_le_bytes());
+            }
+            reseal(&mut image, t * BS, u32::try_from(t).unwrap());
+        }
+        assert!(mount(Arc::new(MemSource::new(image))).is_err(), "{at}");
+    }
+}
+
+/// The writer of rewritable volumes leaves both kinds alone.
+#[test]
+fn the_in_place_writer_refuses_them() {
+    use atlas_fs_core::io::block::MemTarget;
+    for (name, want) in [
+        ("vat-cdr", "virtual partition"),
+        ("vat-cdr-1.50", "virtual partition"),
+        ("cdr", "virtual partition"),
+        ("cdrw", "sparable"),
+        ("dvdrw", "sparable"),
+    ] {
+        let image = fixture(name);
+        assert!(
+            mount(Arc::new(MemSource::new(image.clone()))).is_ok(),
+            "{name}"
+        );
+        let err = mount_writable(Arc::new(MemTarget::new(image)))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains(want), "{name}: {err}");
+    }
+}

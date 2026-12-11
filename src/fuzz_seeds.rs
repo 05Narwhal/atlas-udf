@@ -79,12 +79,37 @@ mod tests {
         for (name, image) in volumes() {
             fs::write(mount_dir.join(name), &image).expect("write mount seed");
         }
+        // The write-once references (X7), cut to end at their VAT.
+        for (name, image) in disc_seeds() {
+            fs::write(mount_dir.join(name), &image).expect("write mount seed");
+        }
+    }
+
+    /// mkudffs VAT images (1.50 and 2.00+ forms), under the input limit.
+    fn disc_seeds() -> Vec<(String, Vec<u8>)> {
+        ["vat-cdr-1.50", "vat-cdr", "vat-dvdr", "vat-bdr-2.60"]
+            .into_iter()
+            .map(|name| {
+                let path = format!("{}/fixtures/{name}.img.zst", env!("CARGO_MANIFEST_DIR"));
+                let packed = fs::read(path).expect("fixture");
+                (
+                    format!("udf-{name}"),
+                    zstd::decode_all(packed.as_slice()).expect("unpack"),
+                )
+            })
+            .collect()
     }
 
     /// Every seed fits the run's input limit, mounts and lists its root.
     #[test]
     fn mount_seeds_are_valid_and_small() {
         for (name, image) in volumes() {
+            assert!(image.len() <= MAX_SEED, "{name}: {} bytes", image.len());
+            let volume = crate::mount(Arc::new(MemSource::new(image)))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(volume.read_dir(volume.root()).is_ok(), "{name}");
+        }
+        for (name, image) in disc_seeds() {
             assert!(image.len() <= MAX_SEED, "{name}: {} bytes", image.len());
             let volume = crate::mount(Arc::new(MemSource::new(image)))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));

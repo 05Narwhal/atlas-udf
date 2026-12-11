@@ -11,9 +11,13 @@
 //! file identifier descriptors; a file's content is short or long allocation
 //! descriptors, or bytes embedded in its file entry.
 //!
-//! Not supported, and named in the error: virtual (packet-written) and
-//! sparable (CD-RW) partitions. Every descriptor's tag (checksum, CRC and
-//! location) is verified before use.
+//! Write-once discs (a virtual partition) are read through their virtual
+//! allocation table (the UDF 1.50 form and the 2.00+ file), found by
+//! searching back from the last recorded sector for the last whole one, so a
+//! disc cut while being written opens at its last whole VAT
+//! ([`mount_recorded`] takes the drive's last recorded sector). Sparable
+//! partitions (CD-RW, DVD-RW) are read through their sparing table. Every
+//! descriptor's tag (checksum, CRC and location) is verified before use.
 //!
 //! Node ids hold the partition reference number in the top 16 bits and the
 //! logical block of the file entry in the low 48.
@@ -353,8 +357,46 @@ enum PartMap {
         under: u16,
         runs: Vec<MetaRun>,
     },
+    /// A physical partition whose packets may be remapped.
+    Sparable {
+        start: u64,
+        len: u64,
+        /// Packet length in blocks.
+        packet: u64,
+        /// (original sector, mapped sector) of every remapped packet.
+        remap: Vec<(u32, u32)>,
+    },
+    /// A virtual partition: block `n` is block `vat.table[n]` of `under`.
+    Virtual {
+        under: u16,
+        vat: Vat,
+    },
     Unsupported(&'static str),
 }
+
+/// A virtual allocation table, as read from the last recorded sectors.
+#[derive(Debug, Clone)]
+struct Vat {
+    /// Virtual block to block of the physical partition (`u32::MAX`: none).
+    table: Vec<u32>,
+    /// The block of the VAT's file entry in the physical partition.
+    #[allow(dead_code)]
+    icb: u32,
+    /// UDF 1.50 form (entries, then an identifier and the previous VAT).
+    #[allow(dead_code)]
+    old: bool,
+    /// The 2.00+ header as recorded (counts, revisions, previous VAT);
+    /// empty in the 1.50 form.
+    #[allow(dead_code)]
+    header: Vec<u8>,
+}
+
+/// The most blocks below the last recorded one searched for a whole VAT.
+const MAX_VAT_SCAN: u64 = 1 << 19;
+/// The largest VAT read (4 bytes per virtual block).
+const MAX_VAT_BYTES: u64 = 64 * 1024 * 1024;
+/// The 2.00+ VAT header without implementation use.
+const VAT_HEADER: usize = 152;
 
 /// A piece of a file's content: `len` bytes at file offset `start`.
 #[derive(Debug, Clone, Copy)]
@@ -430,6 +472,94 @@ impl Inner {
             .ok_or_else(|| corrupt(Location::Block(u64::from(block)), overflow("extent end")))?;
         let size = self.source.len();
         match map {
+            PartMap::Virtual { under, vat } => {
+                if !matches!(
+                    self.maps.get(usize::from(*under)),
+                    Some(PartMap::Physical { .. })
+                ) {
+                    return Err(Error::Unsupported(
+                        "UDF virtual partition over a partition that is not physical".into(),
+                    ));
+                }
+                let mut pieces: Vec<(u64, u64)> = Vec::new();
+                let mut virt = block;
+                let mut left = len;
+                while left > 0 {
+                    let phys = usize::try_from(virt)
+                        .ok()
+                        .and_then(|i| vat.table.get(i).copied())
+                        .filter(|&p| p != u32::MAX)
+                        .ok_or_else(|| {
+                            out_of_range(
+                                "virtual block",
+                                u64::from(virt),
+                                "VAT entries",
+                                vat.table.len() as u64,
+                            )
+                        })?;
+                    let take = left.min(self.bs);
+                    for (disk, piece) in self.resolve(*under, phys, take)? {
+                        match pieces.last_mut() {
+                            Some(last) if last.0.saturating_add(last.1) == disk => {
+                                last.1 = last.1.saturating_add(piece);
+                            }
+                            _ => pieces.push((disk, piece)),
+                        }
+                    }
+                    left = left.saturating_sub(take);
+                    if left > 0 {
+                        virt = virt
+                            .checked_add(1)
+                            .ok_or_else(|| overflow_err("virtual block"))?;
+                    }
+                }
+                Ok(pieces)
+            }
+            PartMap::Sparable {
+                start,
+                len: plen,
+                packet,
+                remap,
+            } => {
+                if end > *plen {
+                    return Err(out_of_range("extent end", end, "partition length", *plen));
+                }
+                let disk = start.checked_add(offset).ok_or_else(|| {
+                    corrupt(Location::Block(u64::from(block)), overflow("extent start"))
+                })?;
+                if len == 0 {
+                    return Ok(Vec::new());
+                }
+                if disk >= size {
+                    return Err(out_of_range("extent start", disk, "volume size", size));
+                }
+                let mut left = len.min(size.saturating_sub(disk));
+                if remap.is_empty() {
+                    return Ok(vec![(disk, left)]);
+                }
+                // Packets are counted from sector 0 of the medium, as the
+                // sparing table's original locations are.
+                let unit = packet.saturating_mul(self.bs).max(self.bs);
+                let mut pos = disk;
+                let mut pieces = Vec::new();
+                while left > 0 {
+                    let packet_at = pos.saturating_sub(pos.checked_rem(unit).unwrap_or(0));
+                    let take = left.min(packet_at.saturating_add(unit).saturating_sub(pos));
+                    let original = packet_at.checked_div(self.bs).unwrap_or(0);
+                    let at = remap
+                        .iter()
+                        .find(|(o, _)| u64::from(*o) == original)
+                        .map_or(pos, |(_, mapped)| {
+                            u64::from(*mapped)
+                                .saturating_mul(self.bs)
+                                .saturating_add(pos.saturating_sub(packet_at))
+                        });
+                    pieces.push((at, take));
+                    pos = pos.saturating_add(take);
+                    left = left.saturating_sub(take);
+                }
+                Ok(pieces)
+            }
             PartMap::Physical { start, len: plen } => {
                 if end > *plen {
                     return Err(out_of_range("extent end", end, "partition length", *plen));
@@ -1017,7 +1147,24 @@ fn read_vds(source: &dyn BlockSource, ss: u64, extent: (u32, u32)) -> Vds {
 /// A partition map as the logical volume descriptor lists it.
 enum RawMap {
     Physical(u16),
-    Metadata { part: u16, main: u32, mirror: u32 },
+    Metadata {
+        part: u16,
+        main: u32,
+        mirror: u32,
+    },
+    /// A virtual partition (write-once media): its blocks are found through
+    /// the VAT, recorded in the physical partition `part`.
+    Virtual {
+        part: u16,
+    },
+    /// A sparable partition (CD-RW, DVD-RW): physical, with packets that
+    /// may be remapped through the sparing tables.
+    Sparable {
+        part: u16,
+        packet: u16,
+        table_bytes: u32,
+        tables: Vec<u32>,
+    },
     Unsupported(&'static str),
 }
 
@@ -1059,9 +1206,39 @@ fn parse_maps(lvd: &[u8]) -> Result<Vec<RawMap>> {
                         mirror: le32(lvd, at.saturating_add(44)).unwrap_or(u32::MAX),
                     }
                 } else if id.starts_with(b"*UDF Virtual Partition") {
-                    RawMap::Unsupported("UDF virtual partition (packet-written disc, VAT)")
+                    RawMap::Virtual {
+                        part: le16(lvd, at.saturating_add(38)).unwrap_or(0),
+                    }
                 } else if id.starts_with(b"*UDF Sparable Partition") {
-                    RawMap::Unsupported("UDF sparable partition (CD-RW)")
+                    // Packet length at 40, the number of tables at 42, the
+                    // bytes of each at 44, their sectors from 48 (measured on
+                    // mkudffs cdrw and dvdrw images).
+                    let count = usize::from(lvd.get(at.saturating_add(42)).copied().unwrap_or(0));
+                    if count == 0
+                        || count > 4
+                        || 48usize.saturating_add(count.saturating_mul(4)) > len
+                    {
+                        return Err(out_of_range(
+                            "sparing table count",
+                            count as u64,
+                            "partition map",
+                            len as u64,
+                        ));
+                    }
+                    let tables = (0..count)
+                        .filter_map(|i| {
+                            le32(
+                                lvd,
+                                at.saturating_add(48).saturating_add(i.saturating_mul(4)),
+                            )
+                        })
+                        .collect();
+                    RawMap::Sparable {
+                        part: le16(lvd, at.saturating_add(38)).unwrap_or(0),
+                        packet: le16(lvd, at.saturating_add(40)).unwrap_or(0),
+                        table_bytes: le32(lvd, at.saturating_add(44)).unwrap_or(0),
+                        tables,
+                    }
                 } else {
                     RawMap::Unsupported("UDF partition map of an unknown type")
                 }
@@ -1086,10 +1263,140 @@ struct Facts {
 
 /// Mounts a UDF volume.
 pub fn mount(source: Arc<dyn BlockSource>) -> Result<Udf> {
-    mount_with(source).map(|(udf, _)| udf)
+    mount_with(source, None).map(|(udf, _)| udf)
 }
 
-fn mount_with(source: Arc<dyn BlockSource>) -> Result<(Udf, Facts)> {
+/// Mounts a UDF volume on a disc whose last recorded sector (in sectors of
+/// `source`'s UDF sector size, from the drive's track information) is
+/// `last_recorded`: a write-once disc's VAT is searched for from there, not
+/// from the end of `source`.
+pub fn mount_recorded(source: Arc<dyn BlockSource>, last_recorded: u64) -> Result<Udf> {
+    mount_with(source, Some(last_recorded)).map(|(udf, _)| udf)
+}
+
+/// The sparing table at sector `at`, if it is whole: the remapped packets.
+fn read_sparing(source: &dyn BlockSource, ss: u64, at: u32, bytes: u32) -> Option<Vec<(u32, u32)>> {
+    let pos = u64::from(at).checked_mul(ss)?;
+    let want = u64::from(bytes)
+        .clamp(56, 65_536)
+        .min(source.len().saturating_sub(pos));
+    let mut buf = vec![0u8; usize::try_from(want).ok()?];
+    source.read_at(pos, &mut buf).ok()?;
+    if verify_tag(&buf, Some(at)) != Some(0) || !buf.get(17..)?.starts_with(b"*UDF Sparing Table") {
+        return None;
+    }
+    let count = usize::from(le16(&buf, 48)?);
+    let end = 56usize.checked_add(count.checked_mul(8)?)?;
+    let entries = buf.get(56..end)?;
+    let mut remap = Vec::new();
+    for e in entries.as_chunks::<8>().0 {
+        let (original, mapped) = (le32(e, 0)?, le32(e, 4)?);
+        // 0xFFFFFFF0 and up: available or defective, not a remap.
+        if original < 0xFFFF_FFF0 {
+            if u64::from(mapped).checked_mul(ss)? >= source.len() {
+                return None;
+            }
+            remap.push((original, mapped));
+        }
+    }
+    Some(remap)
+}
+
+/// The VAT whose file entry is block `block` of partition `under`, if that
+/// block holds one whole.
+fn try_vat(inner: &Inner, under: u16, block: u32) -> Option<Vat> {
+    let entry = inner.entry(Loc { part: under, block }).ok()?;
+    // A VAT is never larger than the volume it maps (nor 64 MiB): checked
+    // before anything is allocated for it.
+    if entry.size > MAX_VAT_BYTES || entry.size > inner.source.len() {
+        return None;
+    }
+    let mut bytes = vec![0u8; usize::try_from(entry.size).ok()?];
+    inner.content(&entry).ok()?.read_at(0, &mut bytes).ok()?;
+    let words = |b: &[u8]| -> Option<Vec<u32>> {
+        if !b.len().is_multiple_of(4) {
+            return None;
+        }
+        Some(
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect(),
+        )
+    };
+    if entry.file_type == 248 {
+        // 2.00 and later: header (length at 0 counts the implementation use).
+        let header_len = usize::from(le16(&bytes, 0)?);
+        if header_len < VAT_HEADER || header_len > bytes.len() {
+            return None;
+        }
+        return Some(Vat {
+            table: words(bytes.get(header_len..)?)?,
+            icb: block,
+            old: false,
+            header: bytes.get(..header_len)?.to_vec(),
+        });
+    }
+    if entry.file_type == 0 && !entry.extended {
+        // 1.50: entries, a 32-byte identifier, the previous VAT's block.
+        let tail = bytes.len().checked_sub(36)?;
+        if !bytes
+            .get(tail.checked_add(1)?..)?
+            .starts_with(b"*UDF Virtual Alloc Tbl")
+        {
+            return None;
+        }
+        return Some(Vat {
+            table: words(bytes.get(..tail)?)?,
+            icb: block,
+            old: true,
+            header: Vec::new(),
+        });
+    }
+    None
+}
+
+/// The last whole VAT at or below byte `end` of the physical partition that
+/// starts at byte `start` (partition `under`): a cut write leaves sectors
+/// after the last VAT, so the search goes back from the end, read in runs,
+/// the 16-byte tag first.
+fn find_vat(inner: &Inner, under: u16, start: u64, end: u64) -> Result<Vat> {
+    let bs = inner.bs;
+    let top = end.saturating_sub(start).checked_div(bs).unwrap_or(0);
+    let lowest = top.saturating_sub(MAX_VAT_SCAN);
+    let run = 64u64;
+    let mut hi = top;
+    while hi > lowest {
+        let lo = hi.saturating_sub(run).max(lowest);
+        let bytes = hi.saturating_sub(lo).saturating_mul(bs);
+        let mut buf = vec![0u8; usize::try_from(bytes).map_err(|_| overflow_err("VAT search"))?];
+        inner
+            .source
+            .read_at(start.saturating_add(lo.saturating_mul(bs)), &mut buf)?;
+        for block in (lo..hi).rev() {
+            let off =
+                usize::try_from(block.saturating_sub(lo).saturating_mul(bs)).unwrap_or(usize::MAX);
+            let id = le16(&buf, off);
+            if id != Some(TAG_FE) && id != Some(TAG_EFE) {
+                continue;
+            }
+            if let Some(vat) = u32::try_from(block)
+                .ok()
+                .and_then(|b| try_vat(inner, under, b))
+            {
+                return Ok(vat);
+            }
+        }
+        hi = lo;
+    }
+    Err(corrupt(
+        Location::Unspecified,
+        CorruptKind::Other("no whole UDF virtual allocation table near the last recorded sector"),
+    ))
+}
+
+fn mount_with(source: Arc<dyn BlockSource>, last_recorded: Option<u64>) -> Result<(Udf, Facts)> {
     let anchor = find_anchor(&*source)?;
     let ss = anchor.sector;
     let mut vds = read_vds(&*source, ss, anchor.main);
@@ -1146,6 +1453,41 @@ fn mount_with(source: Arc<dyn BlockSource>) -> Result<(Udf, Facts)> {
     for map in &raw {
         maps.push(match map {
             RawMap::Physical(number) => physical(*number)?,
+            RawMap::Sparable {
+                part,
+                packet,
+                table_bytes,
+                tables,
+            } => {
+                let PartMap::Physical { start, len } = physical(*part)? else {
+                    return Err(overflow_err("sparable partition"));
+                };
+                if *packet == 0 {
+                    return Err(corrupt(
+                        Location::Unspecified,
+                        CorruptKind::InvalidValue {
+                            field: "sparable packet length",
+                            value: 0,
+                        },
+                    ));
+                }
+                let remap = tables
+                    .iter()
+                    .find_map(|&at| read_sparing(&*source, ss, at, *table_bytes))
+                    .ok_or_else(|| {
+                        corrupt(
+                            Location::Unspecified,
+                            CorruptKind::Other("no whole UDF sparing table"),
+                        )
+                    })?;
+                PartMap::Sparable {
+                    start,
+                    len,
+                    packet: u64::from(*packet),
+                    remap,
+                }
+            }
+            RawMap::Virtual { .. } => PartMap::Unsupported("UDF virtual partition"),
             RawMap::Metadata { .. } => PartMap::Unsupported("UDF metadata partition"),
             RawMap::Unsupported(what) => PartMap::Unsupported(what),
         });
@@ -1160,6 +1502,36 @@ fn mount_with(source: Arc<dyn BlockSource>) -> Result<(Udf, Facts)> {
         bs,
         maps,
     };
+    for (index, map) in raw.iter().enumerate() {
+        let RawMap::Virtual { part } = map else {
+            continue;
+        };
+        let under = raw
+            .iter()
+            .position(|m| matches!(m, RawMap::Physical(n) if n == part))
+            .and_then(|p| u16::try_from(p).ok())
+            .ok_or_else(|| {
+                corrupt(
+                    Location::Unspecified,
+                    CorruptKind::InvalidValue {
+                        field: "virtual partition's partition number",
+                        value: u64::from(*part),
+                    },
+                )
+            })?;
+        let Some(&PartMap::Physical { start, len }) = inner.maps.get(usize::from(under)) else {
+            return Err(overflow_err("virtual partition"));
+        };
+        let end = last_recorded
+            .and_then(|s| s.checked_add(1)?.checked_mul(ss))
+            .unwrap_or(size)
+            .min(size)
+            .min(start.saturating_add(len));
+        let vat = find_vat(&inner, under, start, end)?;
+        if let Some(slot) = inner.maps.get_mut(index) {
+            *slot = PartMap::Virtual { under, vat };
+        }
+    }
     for (index, map) in raw.iter().enumerate() {
         let RawMap::Metadata { part, main, mirror } = map else {
             continue;
@@ -1501,3 +1873,5 @@ pub use write::{UdfWrite, mount_writable};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_disc;

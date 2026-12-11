@@ -9,7 +9,7 @@ UDF (ECMA-167, OSTA UDF 1.02 to 2.60) is the filesystem of DVD-Video, Blu-ray an
 ## Features
 
 - Anchor volume descriptor pointer and volume descriptor sequences; sector sizes of **512, 2048 and 4096** bytes.
-- **Physical and metadata partitions** (virtual and sparable partitions are reported as unsupported).
+- **Physical, metadata, sparable and virtual partitions**: write-once discs (CD-R, DVD±R, BD-R) are read through their virtual allocation table (UDF 1.50 and 2.00+ forms), opened at the last whole one; CD-RW and DVD-RW through their sparing table.
 - **File entries and extended file entries**, short and long allocation descriptors, data embedded in the entry, and sparse files.
 - Symbolic links, Unicode (dstring) names and timestamps.
 

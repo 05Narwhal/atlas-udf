@@ -309,7 +309,24 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
 /// volume Disk Atlas left open) and only then opens and stamps it.
 fn mount_unreplayed(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
     let source: Arc<dyn BlockSource> = target.clone();
-    let (fs, facts) = mount_with(source.clone())?;
+    let (fs, facts) = mount_with(source.clone(), None)?;
+    // The reader opens write-once and sparable volumes; the in-place writer
+    // does not write them (their writers are X7's).
+    for map in fs.inner.maps.iter() {
+        match map {
+            PartMap::Virtual { .. } => {
+                return Err(Error::unsupported(
+                    "UDF virtual partition (write-once disc, VAT): not written in place",
+                ));
+            }
+            PartMap::Sparable { .. } => {
+                return Err(Error::unsupported(
+                    "UDF sparable partition (CD-RW, DVD-RW): not written in place",
+                ));
+            }
+            _ => {}
+        }
+    }
     let Facts { ss, lvd, pds } = facts;
     // One target sector: the unit a write is all or nothing in.
     let tss = usize::try_from(target.sector_size())
@@ -872,6 +889,8 @@ impl UdfWrite {
             .map(|m| match m {
                 PartMap::Physical { .. } => "physical",
                 PartMap::Metadata { .. } => "metadata",
+                PartMap::Sparable { .. } => "sparable",
+                PartMap::Virtual { .. } => "virtual",
                 PartMap::Unsupported(_) => "unsupported",
             })
             .collect()

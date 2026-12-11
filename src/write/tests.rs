@@ -112,7 +112,7 @@ fn a_volume_left_open_by_disk_atlas_is_replayed() {
 /// What `check` says of the volume as the cut left it, without the replay.
 fn mount_writable_unchecked(target: &Arc<MemTarget>) -> String {
     let source: Arc<dyn atlas_fs_core::io::block::BlockSource> = target.clone();
-    let (fs, facts) = crate::mount_with(source).unwrap();
+    let (fs, facts) = crate::mount_with(source, None).unwrap();
     let _ = (fs, facts);
     // The replay runs inside `mount_writable`; here the damage is read from a
     // copy mounted without it.
