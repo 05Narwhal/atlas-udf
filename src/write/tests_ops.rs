@@ -129,10 +129,11 @@ fn judge(op: &Op, ignore: &[String], image: &[u8]) -> Result<(), String> {
     both.0.extend(op.after().0);
     if !before.is_empty()
         && !after.is_empty()
-        && (!op
-            .steps
-            .iter()
-            .any(|s| format!("{s:?}").starts_with("Rename"))
+        && (op.name == "move-folder"
+            || !op
+                .steps
+                .iter()
+                .any(|s| format!("{s:?}").starts_with("Rename"))
             || !ops::verify(&volume, &both, true, ignore).is_empty())
     {
         return Err(format!("neither before ({before:?}) nor after ({after:?})"));
@@ -140,9 +141,38 @@ fn judge(op: &Op, ignore: &[String], image: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// What the standard list leaves out: a folder moved to another parent (the
+/// new name, then the `..` of the folder, then the old name's deletion).
+pub(super) fn extra_ops() -> Vec<Op> {
+    let d = |len: u64, seed: u64| ops::Data { len, seed };
+    vec![Op {
+        name: "move-folder",
+        setup: vec![
+            ops::Step::Folder("fa".into()),
+            ops::Step::Folder("fb".into()),
+            ops::Step::Folder("fa/sub".into()),
+            ops::Step::Create("fa/sub/f".into(), d(3000, 77)),
+        ],
+        steps: vec![ops::Step::Rename("fa/sub".into(), "fb/sub".into())],
+        heavy: false,
+    }]
+}
+
 fn cuts_of(image: &str, block: u64, mode: atlas_fs_core::testkit::CutMode) -> Vec<String> {
+    cuts_of_named(image, block, mode, None)
+}
+
+fn cuts_of_named(
+    image: &str,
+    block: u64,
+    mode: atlas_fs_core::testkit::CutMode,
+    only: Option<&str>,
+) -> Vec<String> {
     let mut failures = Vec::new();
-    for op in ops::standard(block) {
+    for op in ops::standard(block).into_iter().chain(extra_ops()) {
+        if only.is_some_and(|name| op.name != name) {
+            continue;
+        }
         let op = scaled(op, image);
         if !small(&op, image) || op.name == "create-large" {
             continue;
@@ -204,6 +234,25 @@ fn cuts_hd201_2048() {
 #[test]
 fn cuts_win250() {
     all_cuts("win250.img", 512);
+}
+
+/// Only the folder move, on every cut volume: it is the one operation whose
+/// cut leaves a folder (not a file) under two names.
+#[test]
+fn cuts_of_a_folder_move() {
+    use atlas_fs_core::testkit::CutMode;
+    let mut failures = Vec::new();
+    for (image, block) in [
+        ("hd201-2048.img", 2048),
+        ("hd102-512.img", 512),
+        ("win250.img", 512),
+        ("win102.img", 2048),
+    ] {
+        for mode in [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector] {
+            failures.extend(cuts_of_named(image, block, mode, Some("move-folder")));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
@@ -669,4 +718,126 @@ fn entries(
             return out;
         }
     }
+}
+
+/// Every name of `hello.txt` in the root and in `docs`.
+fn names_of_hello(
+    volume: &super::UdfWrite,
+    hello: atlas_fs_core::fs::NodeId,
+) -> Vec<(atlas_fs_core::fs::NodeId, String)> {
+    use atlas_fs_core::fs::FileSystem;
+    let root = volume.root();
+    let mut folders = vec![root];
+    if let Some(docs) = volume.lookup(root, "docs").unwrap() {
+        folders.push(docs);
+    }
+    let mut names = Vec::new();
+    for folder in folders {
+        for (node, name) in entries(volume, folder) {
+            if node == hello {
+                names.push((folder, name));
+            }
+        }
+    }
+    names
+}
+
+fn hello_node(image: &str) -> atlas_fs_core::fs::NodeId {
+    use atlas_fs_core::fs::FileSystem;
+    let volume = mount_writable(Arc::new(MemTarget::new(fixture(image)))).unwrap();
+    volume.lookup(volume.root(), "hello.txt").unwrap().unwrap()
+}
+
+/// A cut in the middle of removing one name of a file with two names leaves
+/// both names or the one left: never none, never a volume `check` dislikes,
+/// and the file's bytes are whole through whatever name is left. When
+/// `ATLAS_UDF_OUTSIDE_DIR` is set the replayed images are written for the
+/// outside checkers (`x4c-<volume>-remove-name-<mode>-<after>`).
+#[test]
+fn cuts_of_remove_name() {
+    use atlas_fs_core::io::block::BlockTarget;
+    use atlas_fs_core::testkit::CutMode;
+    let mut failures = Vec::new();
+    let outside = std::env::var("ATLAS_UDF_OUTSIDE_DIR").ok();
+    for image in ["hd102-512.img", "hd201-2048.img"] {
+        let base = fixture(image);
+        let hello = hello_node(image);
+        for mode in [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector] {
+            let mut dumped = 0;
+            let result = atlas_fs_core::testkit::run_crash_cuts(
+                mode,
+                &mut || base.clone(),
+                &mut |target: Arc<dyn BlockTarget>| {
+                    let volume = mount_writable(target)?;
+                    let names = names_of_hello(&volume, hello);
+                    let (parent, name) = names.first().cloned().expect("two names");
+                    use atlas_fs_core::fs::FileSystemWrite;
+                    let result = volume.remove_name(parent, &name);
+                    let closed = volume.close();
+                    result.and(closed)
+                },
+                &mut |after, bytes: &[u8]| {
+                    let target = Arc::new(MemTarget::new(bytes.to_vec()));
+                    let volume = mount_writable(target.clone()).map_err(|e| e.to_string())?;
+                    {
+                        let mut guard = volume.state();
+                        volume.begin(&mut guard).map_err(|e| e.to_string())?;
+                    }
+                    volume.finish_for_test();
+                    let report = volume.check().map_err(|e| e.to_string())?;
+                    if !report.is_clean() {
+                        return Err(format!("check: {:?}", report.problems));
+                    }
+                    let names = names_of_hello(&volume, hello);
+                    if names.is_empty() {
+                        return Err("the file has no name left".into());
+                    }
+                    let want = fixture_hello(image, hello);
+                    use atlas_fs_core::fs::{FileSystem, Stream};
+                    let s = volume
+                        .open(hello, Stream::Data)
+                        .map_err(|e| e.to_string())?;
+                    let mut b = vec![0u8; usize::try_from(s.len()).unwrap_or(0)];
+                    atlas_fs_core::io::block::BlockSource::read_at(&*s, 0, &mut b)
+                        .map_err(|e| e.to_string())?;
+                    if b != want {
+                        return Err("the file's bytes changed".into());
+                    }
+                    if let (Some(dir), true) = (&outside, dumped < 2) {
+                        dumped += 1;
+                        let tag = format!("{mode:?}").to_lowercase();
+                        let n = image.trim_end_matches(".img");
+                        ops::dump(
+                            std::path::Path::new(dir),
+                            &format!("x4c-{n}-remove-name-{tag}-{after}"),
+                            "udf",
+                            &target.snapshot(),
+                            &ops::Tree::default(),
+                            &[],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                },
+            );
+            match result {
+                Ok(done) => failures.extend(
+                    done.failures
+                        .iter()
+                        .map(|f| format!("{image} / {mode:?}: {} (after {})", f.message, f.after)),
+                ),
+                Err(e) => failures.push(format!("{image}: uncut run failed: {e}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn fixture_hello(image: &str, hello: atlas_fs_core::fs::NodeId) -> Vec<u8> {
+    let volume = mount_writable(Arc::new(MemTarget::new(fixture(image)))).unwrap();
+    use atlas_fs_core::fs::{FileSystem, Stream};
+    let s = volume.open(hello, Stream::Data).unwrap();
+    let mut b = vec![0u8; usize::try_from(s.len()).unwrap()];
+    atlas_fs_core::io::block::BlockSource::read_at(&*s, 0, &mut b).unwrap();
+    b
 }

@@ -232,7 +232,7 @@ fuzz_target!(|data: &[u8]| {
     let mut ops = 0;
     while input.more() && ops < MAX_OPS {
         ops += 1;
-        let kind = input.byte() % 6;
+        let kind = input.byte() % 7;
         let (a, ak) = known[usize::from(input.byte()) % known.len()];
         let (b, _) = known[usize::from(input.byte()) % known.len()];
         let name = NAMES[usize::from(input.byte()) % NAMES.len()];
@@ -251,6 +251,7 @@ fuzz_target!(|data: &[u8]| {
                 .map(|n| known.push((n, NodeKind::Directory))),
             2 => w.remove(a),
             3 => w.rename(a, b, name),
+            5 => w.remove_name(a, name),
             4 if ak == NodeKind::File => {
                 w.overwrite(a, &mut std::io::repeat(0xA5), len, &times, &mut go)
             }

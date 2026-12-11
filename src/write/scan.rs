@@ -85,6 +85,12 @@ pub(super) struct Scan {
     pub links: HashMap<Loc, (u16, u32)>,
     /// The folder that holds each named entry (the last name seen).
     pub parents: HashMap<Loc, Loc>,
+    /// Every live name of a folder entry, as the folder that holds it, in the
+    /// order walked (a folder has one name; a second one is what a cut
+    /// move leaves).
+    pub dir_names: HashMap<Loc, Vec<Loc>>,
+    /// Where each folder's own `..` points.
+    pub dotdot: HashMap<Loc, Loc>,
     /// Damage found while walking, one line each.
     pub damage: Vec<String>,
     /// Something was met that the writer does not account for (so the
@@ -169,6 +175,8 @@ impl Scan {
             marks: Marks::new(parts),
             links: HashMap::new(),
             parents: HashMap::new(),
+            dir_names: HashMap::new(),
+            dotdot: HashMap::new(),
             damage: Vec::new(),
             unsure: None,
             checked: 0,
@@ -315,6 +323,11 @@ impl Scan {
             *found = found.saturating_add(1);
             if flags & 0x08 == 0 {
                 self.parents.insert(target, folder);
+                if flags & 0x02 != 0 {
+                    self.dir_names.entry(target).or_default().push(folder);
+                }
+            } else {
+                self.dotdot.insert(folder, target);
             }
             if flags & 0x08 == 0 && seen.insert(target) {
                 todo.push(target);

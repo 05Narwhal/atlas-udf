@@ -633,7 +633,7 @@ impl UdfWrite {
 
     /// Repairs a volume Disk Atlas left open: frees what nothing refers to and
     /// puts link counts right. The walk `scan` found nothing it cannot explain.
-    fn repair(&self, state: &mut State, scan: &Scan) -> Result<()> {
+    fn repair(&self, state: &mut State, scan: &mut Scan) -> Result<()> {
         for m in &mut state.maps {
             for block in 0..m.bits() {
                 let used = !m.is_free(block);
@@ -645,6 +645,7 @@ impl UdfWrite {
             m.flush(&*self.target)?;
         }
         self.target.flush()?;
+        self.drop_second_folder_names(scan)?;
         for (loc, (stored, found)) in &scan.links {
             if u32::from(*stored) != *found {
                 self.set_link_count(*loc, u16::try_from(*found).unwrap_or(u16::MAX))?;
@@ -666,11 +667,11 @@ impl UdfWrite {
             return Ok(());
         }
         if !state.scanned {
-            let vetted = self.vet(state)?;
+            let mut vetted = self.vet(state)?;
             // The vet wrote nothing, so a refusal leaves the volume as it was.
             if vetted.repair {
                 state.poisoned = true;
-                self.repair(state, &vetted.scan)?;
+                self.repair(state, &mut vetted.scan)?;
                 state.poisoned = false;
             }
             state.files = vetted.scan.files;

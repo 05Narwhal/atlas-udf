@@ -144,7 +144,14 @@ fn outside_cut_images() {
                 .and_then(|base| std::fs::read(format!("{base}/{image}")).ok());
             whole.unwrap_or_else(|| fixture(image))
         };
-        for op in ops::standard(block) {
+        for op in ops::standard(block)
+            .into_iter()
+            .chain(super::tests_ops::extra_ops())
+        {
+            // `ATLAS_UDF_OUTSIDE_ONLY=<operation>` runs just that one.
+            if std::env::var("ATLAS_UDF_OUTSIDE_ONLY").is_ok_and(|only| only != op.name) {
+                continue;
+            }
             let large = op.name == "create-large";
             if large && image != "win250.img" {
                 continue;
@@ -180,8 +187,8 @@ fn outside_cut_images() {
                     },
                     &mut |after, bytes: &[u8]| {
                         seen += 1;
-                        // The 1st, then every 7th, up to three per mode.
-                        if !(seen == 1 || seen.is_multiple_of(7)) || wanted.len() >= 3 {
+                        // The first four, then every 7th, up to six per mode.
+                        if !(seen <= 4 || seen.is_multiple_of(7)) || wanted.len() >= 6 {
                             return Ok(());
                         }
                         wanted.insert(after);

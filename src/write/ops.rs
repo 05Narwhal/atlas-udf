@@ -1262,6 +1262,61 @@ impl UdfWrite {
         self.finish(state)
     }
 
+    /// A cut folder move leaves the folder under two names (the new one is
+    /// written first, the old one deleted last). A folder may have only one:
+    /// the name in the folder its own `..` points at stays (that is the
+    /// state the cut reached), the others are marked deleted. Two names in
+    /// one folder (a cut rename in place): the first stays. Counts and the
+    /// parent map in `scan` follow.
+    pub(super) fn drop_second_folder_names(&self, scan: &mut super::scan::Scan) -> Result<()> {
+        let doubles: Vec<(Loc, Vec<Loc>)> = scan
+            .dir_names
+            .iter()
+            .filter(|(_, folders)| folders.len() > 1)
+            .map(|(dir, folders)| (*dir, folders.clone()))
+            .collect();
+        for (dir, folders) in doubles {
+            let at = scan.dotdot.get(&dir).copied();
+            let kept = at
+                .filter(|a| folders.contains(a))
+                .or_else(|| folders.first().copied())
+                .ok_or_else(|| Error::unsupported("a folder with no name"))?;
+            let mut distinct: Vec<Loc> = Vec::new();
+            for f in &folders {
+                if !distinct.contains(f) {
+                    distinct.push(*f);
+                }
+            }
+            for folder in distinct {
+                let entry = self.fs.inner.entry(folder)?;
+                let (data, records) = self.folder_records(&entry)?;
+                let skip = usize::from(folder == kept);
+                let names: Vec<Record> = records
+                    .iter()
+                    .filter(|r| r.3 == dir && r.2 & 0x08 == 0)
+                    .copied()
+                    .collect();
+                for (pos, total, _, _) in names.into_iter().skip(skip) {
+                    let mut rec = data
+                        .get(pos..pos.saturating_add(total))
+                        .ok_or_else(|| Error::unsupported("a name record"))?
+                        .to_vec();
+                    let at_loc = le32(&rec, 12).unwrap_or(0);
+                    if let Some(f) = rec.get_mut(18) {
+                        *f |= 0x04;
+                    }
+                    tag::seal(&mut rec, at_loc);
+                    self.replace_record(folder, &entry, pos, &rec, None)?;
+                    if let Some((_, found)) = scan.links.get_mut(&dir) {
+                        *found = found.saturating_sub(1);
+                    }
+                }
+            }
+            scan.parents.insert(dir, kept);
+        }
+        self.target.flush()
+    }
+
     fn remove_name_body(&self, parent: NodeId, name: &str) -> Result<()> {
         let from = self.folder_loc(parent)?;
         let node = self
@@ -1278,6 +1333,7 @@ impl UdfWrite {
         let mut guard = self.state();
         let state = &mut *guard;
         self.begin(state)?;
+        self.require_live(state, from)?;
         let folder = self.fs.inner.entry(from)?;
         let (data, records) = self.folder_records(&folder)?;
         let wanted = Self::cs0(name);
@@ -1287,12 +1343,19 @@ impl UdfWrite {
             let l_fi = usize::from(data.get(r.0.saturating_add(19)).copied().unwrap_or(0));
             data.get(at..at.saturating_add(l_fi)) == Some(wanted.as_slice())
         };
-        let &(pos, total, _, _) = records
+        let here: Vec<&Record> = records
             .iter()
             .filter(|r| r.3 == loc && r.2 & 0x08 == 0)
-            .find(named)
-            .or_else(|| records.iter().find(|r| r.3 == loc && r.2 & 0x08 == 0))
-            .ok_or_else(|| Error::unsupported("a name that is not in its folder"))?;
+            .collect();
+        // By its stored name; a single record of the item in the folder is
+        // the name even when the stored spelling differs (a case-insensitive
+        // lookup); with several, a miss is a refusal, not a guess.
+        let found = here.iter().copied().find(named).or_else(|| match here[..] {
+            [only] => Some(only),
+            _ => None,
+        });
+        let &(pos, total, _, _) =
+            found.ok_or_else(|| Error::unsupported("a name that is not in its folder"))?;
         let mut rec = data
             .get(pos..pos.saturating_add(total))
             .ok_or_else(|| Error::unsupported("a name record"))?
