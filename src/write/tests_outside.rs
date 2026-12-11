@@ -181,7 +181,7 @@ fn outside_cut_images() {
                     &mut |after, bytes: &[u8]| {
                         seen += 1;
                         // The 1st, then every 7th, up to three per mode.
-                        if !(seen == 1 || seen % 7 == 0) || wanted.len() >= 3 {
+                        if !(seen == 1 || seen.is_multiple_of(7)) || wanted.len() >= 3 {
                             return Ok(());
                         }
                         wanted.insert(after);
