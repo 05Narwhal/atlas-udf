@@ -537,10 +537,12 @@ impl Inner {
                 if remap.is_empty() {
                     return Ok(vec![(disk, left)]);
                 }
-                // Packets are counted from sector 0 of the medium, as the
-                // sparing table's original locations are.
+                // An original location is the packet's first block in the
+                // partition, packets counted from the partition's start; a
+                // mapped location is a sector of the medium (both measured:
+                // the kernel reads a remapped packet only so, X7).
                 let unit = packet.saturating_mul(self.bs).max(self.bs);
-                let mut pos = disk;
+                let mut pos = offset;
                 let mut pieces = Vec::new();
                 while left > 0 {
                     let packet_at = pos.saturating_sub(pos.checked_rem(unit).unwrap_or(0));
@@ -549,7 +551,7 @@ impl Inner {
                     let at = remap
                         .iter()
                         .find(|(o, _)| u64::from(*o) == original)
-                        .map_or(pos, |(_, mapped)| {
+                        .map_or(start.saturating_add(pos), |(_, mapped)| {
                             u64::from(*mapped)
                                 .saturating_mul(self.bs)
                                 .saturating_add(pos.saturating_sub(packet_at))
@@ -1371,12 +1373,23 @@ fn find_vat(inner: &Inner, under: u16, start: u64, end: u64) -> Result<Vat> {
         let lo = hi.saturating_sub(run).max(lowest);
         let bytes = hi.saturating_sub(lo).saturating_mul(bs);
         let mut buf = vec![0u8; usize::try_from(bytes).map_err(|_| overflow_err("VAT search"))?];
-        inner
+        // A run a drive cannot read in one piece (sectors past what is
+        // recorded) is read a tag at a time; unreadable blocks are skipped.
+        let whole = inner
             .source
-            .read_at(start.saturating_add(lo.saturating_mul(bs)), &mut buf)?;
+            .read_at(start.saturating_add(lo.saturating_mul(bs)), &mut buf)
+            .is_ok();
         for block in (lo..hi).rev() {
             let off =
                 usize::try_from(block.saturating_sub(lo).saturating_mul(bs)).unwrap_or(usize::MAX);
+            let readable = whole || {
+                let at = start.saturating_add(block.saturating_mul(bs));
+                buf.get_mut(off..off.saturating_add(16))
+                    .is_some_and(|tag| inner.source.read_at(at, tag).is_ok())
+            };
+            if !readable {
+                continue;
+            }
             let id = le16(&buf, off);
             if id != Some(TAG_FE) && id != Some(TAG_EFE) {
                 continue;
@@ -1608,7 +1621,7 @@ fn mount_with(source: Arc<dyn BlockSource>, last_recorded: Option<u64>) -> Resul
     });
     info.format = Some("UDF");
     info.total_bytes = inner.maps.iter().find_map(|m| match m {
-        PartMap::Physical { len, .. } => Some(*len),
+        PartMap::Physical { len, .. } | PartMap::Sparable { len, .. } => Some(*len),
         _ => None,
     });
     info.local_times = false;

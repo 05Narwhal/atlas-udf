@@ -163,6 +163,8 @@ fn sparable_discs_read() {
     let dir = root.iter().find(|(n, ..)| n == "dir").unwrap().1;
     let hello = fs.lookup(dir, "hello.txt").unwrap().unwrap();
     assert!(!fs.open(hello, Stream::Data).unwrap().is_empty());
+    // A sparable volume has a capacity (UDF has no allocation map yet).
+    assert!(fs.info().total_bytes.is_some_and(|b| b > 0));
     // dvdrw: every file in the root opens and reads to its end.
     let fs = mount(Arc::new(MemSource::new(fixture("dvdrw")))).unwrap();
     for (name, node, kind) in names(&fs, fs.root()) {
@@ -187,8 +189,10 @@ fn remap(image: &mut [u8], tables: &[usize], index: usize, original: u32, mapped
 }
 
 /// Measured: packets of 32 sectors, tables at 160 and 32736, the first
-/// spare packet at 288. A remapped packet is read from its spare; the
-/// original sectors are not read at all.
+/// spare packet at 288; the kernel reads a remapped packet only when its
+/// original location is the packet's block in the partition (start 1312),
+/// the mapped one a sector of the medium (`x7\\kernel-variants2.log`). A
+/// remapped packet is read from its spare; the original is not read.
 #[test]
 fn a_remapped_packet_is_read_from_its_spare() {
     let image = fixture("cdrw");
@@ -216,15 +220,61 @@ fn a_remapped_packet_is_read_from_its_spare() {
     };
     // Control: without the table entry the zeroed packet is what is read.
     assert_ne!(read(moved.clone()).as_ref(), Some(&want));
-    let mut fixed = moved;
+    // An absolute sector as the original is no remap (the kernel agrees).
+    let mut absolute = moved.clone();
     remap(
-        &mut fixed,
+        &mut absolute,
         &[160, 32736],
         0,
         u32::try_from(packet).unwrap(),
         288,
     );
+    assert_ne!(read(absolute).as_ref(), Some(&want));
+    let mut fixed = moved;
+    remap(
+        &mut fixed,
+        &[160, 32736],
+        0,
+        u32::try_from(packet - 1312).unwrap(),
+        288,
+    );
     assert_eq!(read(fixed).as_ref(), Some(&want));
+}
+
+/// The root moved: virtual block 1 is physical block 42 (sector 299), the
+/// original sector zeroed, a new VAT at sector 300. `tag` is the root's
+/// (and its embedded records') tag location.
+fn moved_root(tag: u32) -> Vec<u8> {
+    let base = fixture("vat-cdr");
+    let mut img = base[..299 * BS].to_vec();
+    img.extend_from_slice(&base[258 * BS..259 * BS]);
+    img.extend_from_slice(&base[299 * BS..300 * BS]);
+    img[258 * BS..259 * BS].fill(0);
+    let root = 299 * BS;
+    let le32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let (lea, lad) = (le32(&img, root + 208), le32(&img, root + 212));
+    let mut p = root + 216 + lea;
+    while p + 38 <= root + 216 + lea + lad {
+        let next = p + ((38 + usize::from(img[p + 36]) + usize::from(img[p + 19]) + 3) & !3);
+        reseal(&mut img, p, tag);
+        p = next;
+    }
+    reseal(&mut img, root, tag);
+    img[300 * BS + 216 + 152 + 4..300 * BS + 216 + 152 + 8].copy_from_slice(&42u32.to_le_bytes());
+    reseal(&mut img, 300 * BS, 43);
+    img
+}
+
+/// Measured with the kernel (`x7\\kernel-variants.log`, read-only mount of
+/// both): a descriptor in a virtual partition carries its **virtual** block
+/// as its tag location; the physical block is refused.
+#[test]
+fn a_virtual_block_is_read_where_the_vat_points() {
+    let fs = mount(Arc::new(MemSource::new(moved_root(1)))).unwrap();
+    assert_eq!(vat_of(&fs).table, vec![0, 42]);
+    assert!(names(&fs, fs.root()).is_empty());
+    assert_eq!(fs.metadata(fs.root()).unwrap().kind, NodeKind::Directory);
+    assert!(mount(Arc::new(MemSource::new(moved_root(42)))).is_err());
 }
 
 #[test]
@@ -277,4 +327,40 @@ fn the_in_place_writer_refuses_them() {
             .unwrap();
         assert!(err.to_string().contains(want), "{name}: {err}");
     }
+}
+
+/// A source whose reads fail where they touch `bad` (a drive's unrecorded
+/// sectors).
+struct Holey {
+    inner: MemSource,
+    bad: std::ops::Range<u64>,
+}
+
+impl BlockSource for Holey {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+    fn sector_size(&self) -> u32 {
+        2048
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let end = offset + buf.len() as u64;
+        if offset < self.bad.end && end > self.bad.start {
+            return Err(Error::unsupported("unreadable sector"));
+        }
+        self.inner.read_at(offset, buf)
+    }
+}
+
+#[test]
+fn unreadable_sectors_after_the_vat_are_passed_over() {
+    let mut image = fixture("vat-cdr");
+    let recorded = image.len() as u64;
+    image.resize(image.len() + 40 * BS, 0);
+    let source = Holey {
+        inner: MemSource::new(image),
+        bad: recorded + 5 * 2048..recorded + 7 * 2048,
+    };
+    let fs = mount(Arc::new(source)).unwrap();
+    assert_eq!(vat_of(&fs).icb, 42);
 }
