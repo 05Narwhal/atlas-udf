@@ -32,6 +32,14 @@ fn small(op: &Op, name: &str) -> bool {
     !(name.starts_with("hd") && matches!(op.name, "create-large" | "remove-empty-folder"))
 }
 
+pub(super) fn small_for_outside(op: &Op, name: &str) -> bool {
+    small(op, name)
+}
+
+pub(super) fn scaled_for_outside(op: Op, image: &str) -> Op {
+    scaled(op, image)
+}
+
 /// The metadata partition of the Windows 2.50 volume holds 2 048 blocks and
 /// the 8 MiB volumes about 4 000: the many-files operation is scaled to them
 /// (a metadata partition that cannot grow is a documented limit).

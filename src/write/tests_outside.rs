@@ -114,3 +114,125 @@ fn outside_images() {
         .unwrap();
     }
 }
+
+/// Images a crash cut left, after the documented replay (the first write
+/// repairs and closes), for the outside checkers: per volume and operation
+/// kind a few cut points in each cut mode, written as
+/// `x4c-<volume>-<operation>-<mode>-<after>.img` with an `expect.json` of
+/// what the replayed volume holds (before, after, or a rename's both names;
+/// only what our own reader shows after we asserted it is one of those).
+/// `create-large` is cut in `Fail` mode on the Windows 2.50 volume only.
+/// Run: `cargo test --release --lib outside_cut_images -- --ignored`.
+#[test]
+#[ignore = "writes images for the outside checkers"]
+fn outside_cut_images() {
+    use atlas_fs_core::io::block::BlockTarget;
+    use atlas_fs_core::testkit::CutMode;
+    let dir = std::path::PathBuf::from(std::env::var("ATLAS_UDF_OUTSIDE_DIR").unwrap());
+    let mut problems = Vec::new();
+    for (image, block, whole_partition) in [
+        ("hd102-512.img", 512u64, false),
+        ("hd201-2048.img", 2048, false),
+        ("win250.img", 512, true),
+        ("win102.img", 2048, true),
+    ] {
+        let name = image.trim_end_matches(".img");
+        let base_bytes = || {
+            let whole = whole_partition
+                .then(|| std::env::var("ATLAS_UDF_OUTSIDE_BASE").ok())
+                .flatten()
+                .and_then(|base| std::fs::read(format!("{base}/{image}")).ok());
+            whole.unwrap_or_else(|| fixture(image))
+        };
+        for op in ops::standard(block) {
+            let large = op.name == "create-large";
+            if large && image != "win250.img" {
+                continue;
+            }
+            if !large && !super::tests_ops::small_for_outside(&op, image) {
+                continue;
+            }
+            let op = super::tests_ops::scaled_for_outside(op, image);
+            let fresh = Arc::new(MemTarget::new(base_bytes()));
+            let ignore = ops::top_names(&mount_writable(fresh.clone()).unwrap()).unwrap();
+            {
+                let volume = mount_writable(fresh.clone()).unwrap();
+                op.prepare(&volume).unwrap();
+                volume.close().unwrap();
+            }
+            let base = fresh.snapshot();
+            let modes: &[CutMode] = if large {
+                &[CutMode::Fail]
+            } else {
+                &[CutMode::TearSector, CutMode::DropSilently]
+            };
+            for &mode in modes {
+                let mut seen = 0usize;
+                let mut wanted = std::collections::BTreeSet::new();
+                let result = atlas_fs_core::testkit::run_crash_cuts(
+                    mode,
+                    &mut || base.clone(),
+                    &mut |target: Arc<dyn BlockTarget>| {
+                        let volume = mount_writable(target)?;
+                        let result = op.run(&volume);
+                        let closed = volume.close();
+                        result.and(closed)
+                    },
+                    &mut |after, bytes: &[u8]| {
+                        seen += 1;
+                        // The 1st, then every 7th, up to three per mode.
+                        if !(seen == 1 || seen % 7 == 0) || wanted.len() >= 3 {
+                            return Ok(());
+                        }
+                        wanted.insert(after);
+                        let target = Arc::new(MemTarget::new(bytes.to_vec()));
+                        let volume = mount_writable(target.clone()).map_err(|e| e.to_string())?;
+                        {
+                            let mut guard = volume.state();
+                            volume.begin(&mut guard).map_err(|e| e.to_string())?;
+                        }
+                        volume.finish_for_test();
+                        let report = volume.check().map_err(|e| e.to_string())?;
+                        if !report.is_clean() {
+                            return Err(format!("check: {:?}", report.problems));
+                        }
+                        let expect = if op.name == "many-files" {
+                            ops::Tree::default()
+                        } else {
+                            let before = op.before();
+                            let after_tree = op.after();
+                            let mut both = before.clone();
+                            both.0.extend(after_tree.0.clone());
+                            [before, after_tree, both]
+                                .into_iter()
+                                .find(|t| ops::verify(&volume, t, true, &ignore).is_empty())
+                                .ok_or_else(|| "neither before, after nor both names".to_owned())?
+                        };
+                        let tag = format!("{mode:?}").to_lowercase();
+                        let op_name = op.name.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+                        ops::dump(
+                            &dir,
+                            &format!("x4c-{name}-{op_name}-{tag}-{after}"),
+                            "udf",
+                            &target.snapshot(),
+                            &expect,
+                            &[],
+                        )
+                        .map_err(|e| e.to_string())
+                    },
+                );
+                match result {
+                    Ok(done) => problems.extend(
+                        done.failures
+                            .iter()
+                            .map(|f| format!("{image} / {} / {mode:?}: {}", op.name, f.message)),
+                    ),
+                    Err(e) => {
+                        problems.push(format!("{image} / {}: uncut run failed: {e}", op.name))
+                    }
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
