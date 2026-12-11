@@ -794,7 +794,12 @@ impl FileSystem for UdfWrite {
 
 impl FileSystemWrite for UdfWrite {
     fn write_support(&self, _node: NodeId) -> WriteSupport {
-        WriteSupport::all()
+        // `links` is what makes the app delete a file by the name the person
+        // picked (`remove_name`), so a file with several names can be deleted.
+        // New hard links are not offered (`link` stays unsupported).
+        let mut support = WriteSupport::all();
+        support.links = atlas_fs_core::fs::Allowed::Yes;
+        support
     }
     fn create_dir(&self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
         self.do_create_dir(parent, name, times)
@@ -825,6 +830,9 @@ impl FileSystemWrite for UdfWrite {
     }
     fn remove(&self, node: NodeId) -> Result<()> {
         self.do_remove(node)
+    }
+    fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.do_remove_name(parent, name)
     }
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
         self.do_check_name(parent, name)

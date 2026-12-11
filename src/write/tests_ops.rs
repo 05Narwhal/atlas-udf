@@ -577,3 +577,88 @@ fn read_path(volume: &super::UdfWrite, path: &str) -> Option<Vec<u8>> {
     atlas_fs_core::io::block::BlockSource::read_at(&*source, 0, &mut bytes).ok()?;
     Some(bytes)
 }
+
+/// A file with several names (a cut rename leaves one; the kernel volumes
+/// have one) goes by the name the person picked: the other name keeps the
+/// file, the last name takes it away, and `check` is clean throughout.
+#[test]
+fn one_name_of_a_file_with_several_names_goes_and_the_last_takes_the_file() {
+    use atlas_fs_core::fs::{FileSystem, FileSystemWrite};
+    let mut seen = 0;
+    for image in ALL {
+        let target = Arc::new(MemTarget::new(fixture(image)));
+        let volume = mount_writable(target.clone()).unwrap();
+        let root = volume.root();
+        let hello = volume.lookup(root, "hello.txt").unwrap().unwrap();
+        // Every name of it, in the root and in `docs`.
+        let mut names: Vec<(atlas_fs_core::fs::NodeId, String)> = Vec::new();
+        let mut folders = vec![root];
+        if let Some(docs) = volume.lookup(root, "docs").unwrap() {
+            folders.push(docs);
+        }
+        for folder in folders {
+            for (node, name) in entries(&volume, folder) {
+                if node == hello {
+                    names.push((folder, name));
+                }
+            }
+        }
+        if names.len() < 2 {
+            continue;
+        }
+        seen += 1;
+        let bytes = volume
+            .open(hello, atlas_fs_core::fs::Stream::Data)
+            .map(|s| {
+                let mut b = vec![0u8; usize::try_from(s.len()).unwrap()];
+                atlas_fs_core::io::block::BlockSource::read_at(&*s, 0, &mut b).unwrap();
+                b
+            })
+            .unwrap();
+        volume.remove_name(names[0].0, &names[0].1).unwrap();
+        assert!(
+            volume.check().unwrap().is_clean(),
+            "{image}: after one name"
+        );
+        let again = mount_writable(Arc::new(MemTarget::new(target.snapshot()))).unwrap();
+        assert_eq!(
+            again.lookup(names[0].0, &names[0].1).unwrap(),
+            None,
+            "{image}"
+        );
+        let other = again.lookup(names[1].0, &names[1].1).unwrap().unwrap();
+        let s = again.open(other, atlas_fs_core::fs::Stream::Data).unwrap();
+        let mut b = vec![0u8; usize::try_from(s.len()).unwrap()];
+        atlas_fs_core::io::block::BlockSource::read_at(&*s, 0, &mut b).unwrap();
+        assert_eq!(b, bytes, "{image}: other name");
+        again.remove_name(names[1].0, &names[1].1).unwrap();
+        assert!(
+            again.check().unwrap().is_clean(),
+            "{image}: after the last name"
+        );
+        assert_eq!(
+            again.lookup(names[1].0, &names[1].1).unwrap(),
+            None,
+            "{image}"
+        );
+    }
+    assert!(seen > 0, "no volume has a file with two names");
+}
+
+fn entries(
+    volume: &super::UdfWrite,
+    folder: atlas_fs_core::fs::NodeId,
+) -> Vec<(atlas_fs_core::fs::NodeId, String)> {
+    use atlas_fs_core::fs::{DirBatch, FileSystem};
+    let mut stream = volume.read_dir(folder).unwrap();
+    let mut batch = DirBatch::new();
+    let mut out = Vec::new();
+    loop {
+        batch.clear();
+        let progress = stream.next_batch(&mut batch, 1024).unwrap();
+        out.extend(batch.iter().map(|e| (e.node, e.name.to_owned())));
+        if !matches!(progress, atlas_fs_core::fs::DirProgress::More) {
+            return out;
+        }
+    }
+}

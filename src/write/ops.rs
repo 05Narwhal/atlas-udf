@@ -978,6 +978,13 @@ impl UdfWrite {
         self.settle(result)
     }
 
+    /// Removes the one name `name` in `parent`. The item and its blocks go
+    /// with its last name; a file that has other names keeps them.
+    pub(super) fn do_remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        let result = self.remove_name_body(parent, name);
+        self.settle(result)
+    }
+
     pub(super) fn do_overwrite(
         &self,
         node: NodeId,
@@ -1253,6 +1260,59 @@ impl UdfWrite {
             state.files = state.files.saturating_sub(1);
         }
         self.finish(state)
+    }
+
+    fn remove_name_body(&self, parent: NodeId, name: &str) -> Result<()> {
+        let from = self.folder_loc(parent)?;
+        let node = self
+            .fs
+            .lookup(parent, name)?
+            .ok_or(Error::NotFound { node: parent.0 })?;
+        let loc =
+            Loc::from_node(node).ok_or_else(|| Error::unsupported("a node of another volume"))?;
+        let entry = self.fs.inner.entry(loc)?;
+        if entry.kind == NodeKind::Directory || entry.links <= 1 {
+            return self.remove_body(node);
+        }
+        // A file with several names: only this record goes.
+        let mut guard = self.state();
+        let state = &mut *guard;
+        self.begin(state)?;
+        let folder = self.fs.inner.entry(from)?;
+        let (data, records) = self.folder_records(&folder)?;
+        let wanted = Self::cs0(name);
+        let named = |r: &&Record| {
+            let l_iu = usize::from(le16(&data, r.0.saturating_add(36)).unwrap_or(0));
+            let at = r.0.saturating_add(38).saturating_add(l_iu);
+            let l_fi = usize::from(data.get(r.0.saturating_add(19)).copied().unwrap_or(0));
+            data.get(at..at.saturating_add(l_fi)) == Some(wanted.as_slice())
+        };
+        let &(pos, total, _, _) = records
+            .iter()
+            .filter(|r| r.3 == loc && r.2 & 0x08 == 0)
+            .find(named)
+            .or_else(|| records.iter().find(|r| r.3 == loc && r.2 & 0x08 == 0))
+            .ok_or_else(|| Error::unsupported("a name that is not in its folder"))?;
+        let mut rec = data
+            .get(pos..pos.saturating_add(total))
+            .ok_or_else(|| Error::unsupported("a name record"))?
+            .to_vec();
+        let at_loc = le32(&rec, 12).unwrap_or(0);
+        if let Some(f) = rec.get_mut(18) {
+            *f |= 0x04;
+        }
+        tag::seal(&mut rec, at_loc);
+        // The name goes first (the commit), then the count: a cut between them
+        // leaves a count one too high, which the replay at the next write puts right.
+        self.replace_record(from, &folder, pos, &rec, None)?;
+        self.target.flush()?;
+        self.set_link_count(loc, entry.links.saturating_sub(1))?;
+        state.files = state.files.saturating_sub(1);
+        let result = self.finish(state);
+        // Which folder names the item now is not tracked per name: the next
+        // write looks the whole volume over again.
+        state.scanned = false;
+        result
     }
 
     /// An item nothing names any more (removed, or never in this volume) is
