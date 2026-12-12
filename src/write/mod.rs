@@ -51,3 +51,5 @@ mod tests_sparable;
 mod tests_vat;
 #[cfg(test)]
 mod tests_vat_check;
+#[cfg(test)]
+mod tests_vat_ops;

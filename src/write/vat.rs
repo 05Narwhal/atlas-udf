@@ -18,14 +18,21 @@
 //! names changes is written again, whole, the same way. Space the old copies
 //! held stays used, as on any write-once disc.
 //!
-//! Not yet: the 1.50 VAT form, overwrite, rename, remove, and a new volume
-//! for a blank disc (X7, later sessions).
+//! Overwrite, rename and remove are appends too: an overwritten file's new
+//! data and its entry go to new places under the **same virtual block**; a
+//! name that goes is dropped from its folder's rewritten records (a file that
+//! has other names keeps its entry, written again with one link less, a file
+//! with no name left has its virtual block unmapped); a rename moves the
+//! record (a moved folder's `..` record and both parents' link counts too).
+//!
+//! Not yet: the 1.50 VAT form and a new volume for a blank disc (X7, later
+//! sessions).
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use atlas_fs_core::error::{Error, Result};
-use atlas_fs_core::fs::{CheckReport, NewTimes, NodeId, ProblemKind};
+use atlas_fs_core::fs::{CheckReport, NewTimes, NodeId, NodeKind, ProblemKind};
 use atlas_fs_core::io::block::BlockSource;
 
 use super::mount::{timestamp_now, timestamp_of};
@@ -55,6 +62,34 @@ struct NewFile {
     len: u64,
     unique: u64,
     times: NewTimes,
+}
+
+/// New content for an existing file: data in the physical partition (or
+/// embedded in its entry), the entry under its old virtual block.
+struct Content {
+    source: Arc<dyn BlockSource>,
+    len: u64,
+    count: u32,
+}
+
+/// An existing file entry that is written again: new content, a new link
+/// count, or both.
+struct Changed {
+    entry: Entry,
+    raw: Vec<u8>,
+    links: u16,
+    content: Option<Content>,
+    times: NewTimes,
+}
+
+/// A name record of a folder (not deleted).
+struct Rec {
+    pos: usize,
+    total: usize,
+    flags: u8,
+    target: Loc,
+    unique: u32,
+    name: Vec<u8>,
 }
 
 /// A folder whose names change (or that is new).
@@ -93,7 +128,9 @@ pub struct UdfAppend {
     folders: u32,
     extended: bool,
     template: Vec<u8>,
-    new_files: Vec<NewFile>,
+    /// New files by virtual block (the order they were made in).
+    new_files: BTreeMap<u32, NewFile>,
+    changed: BTreeMap<u32, Changed>,
     dirs: BTreeMap<u32, Dir>,
 }
 
@@ -171,7 +208,8 @@ pub fn mount_append(
         folders: scan.folders,
         extended: root.extended,
         template,
-        new_files: Vec::new(),
+        new_files: BTreeMap::new(),
+        changed: BTreeMap::new(),
         dirs: BTreeMap::new(),
         fs,
     })
@@ -339,9 +377,19 @@ impl UdfAppend {
 
     fn virtual_loc(&self, node: NodeId) -> Result<Loc> {
         match Loc::from_node(node) {
-            Some(loc) if loc.part == self.vpart => Ok(loc),
+            Some(loc) if loc.part == self.vpart && self.live(loc.block) => Ok(loc),
             _ => Err(Error::NotFound { node: node.0 }),
         }
+    }
+
+    /// Is the virtual block an entry of this change list's tree (mapped, or
+    /// new and not yet placed)?
+    fn live(&self, block: u32) -> bool {
+        let mapped = self
+            .table
+            .get(usize::try_from(block).unwrap_or(usize::MAX))
+            .is_some_and(|&p| p != u32::MAX);
+        mapped || self.dirs.contains_key(&block) || self.new_files.contains_key(&block)
     }
 
     /// A new virtual block, to be given its place by `plan`.
@@ -376,6 +424,9 @@ impl UdfAppend {
             }
             let mut data = vec![0u8; usize::try_from(entry.size).map_err(|_| too_big())?];
             inner.content(&entry)?.read_at(0, &mut data)?;
+            // The folder is written again whole: records marked deleted are
+            // dropped (the compaction a rewritable volume lacks).
+            let data = drop_deleted(&data);
             let raw = inner.read_at_loc(loc, self.bs)?;
             let names = folder_names(&data);
             let mut old_blocks = Vec::new();
@@ -480,15 +531,7 @@ impl UdfAppend {
             return Err(too_big());
         }
         let virt = self.new_virtual(1)?;
-        let area = usize::try_from(self.bs)
-            .unwrap_or(2048)
-            .saturating_sub(if self.extended { 216 } else { 176 });
-        let embedded = len > 0 && len <= u64::try_from(area).unwrap_or(0);
-        let count = if embedded || len == 0 {
-            0
-        } else {
-            u32::try_from(len.div_ceil(self.bs)).map_err(|_| too_big())?
-        };
+        let count = self.shape(len, 0)?;
         let unique = self.next_unique();
         let loc = Loc {
             part: self.vpart,
@@ -498,16 +541,281 @@ impl UdfAppend {
         let p = self.dir(parent)?;
         p.data.extend_from_slice(&fid);
         p.names.insert(fold(name));
-        self.new_files.push(NewFile {
+        self.new_files.insert(
             virt,
-            count,
-            source,
-            len,
-            unique,
-            times: *times,
-        });
+            NewFile {
+                virt,
+                count,
+                source,
+                len,
+                unique,
+                times: *times,
+            },
+        );
         self.files = self.files.saturating_add(1);
         Ok(loc.node())
+    }
+
+    /// Blocks of data a file of `len` bytes takes in the physical partition:
+    /// none when it is empty or fits in its entry beside `ea` bytes of
+    /// extended attributes.
+    fn shape(&self, len: u64, ea: usize) -> Result<u32> {
+        let header = if self.extended { 216usize } else { 176 };
+        let area = usize::try_from(self.bs)
+            .unwrap_or(2048)
+            .saturating_sub(header)
+            .saturating_sub(ea);
+        if len <= u64::try_from(area).unwrap_or(0) {
+            return Ok(0);
+        }
+        u32::try_from(len.div_ceil(self.bs)).map_err(|_| too_big())
+    }
+
+    fn unmap(&mut self, block: u32) {
+        if let Some(slot) = self
+            .table
+            .get_mut(usize::try_from(block).unwrap_or(usize::MAX))
+        {
+            *slot = u32::MAX;
+        }
+    }
+
+    /// The link count of an existing file as the change list has it.
+    fn links_of(&self, loc: Loc) -> Result<u16> {
+        match self.changed.get(&loc.block) {
+            Some(c) => Ok(c.links),
+            None => Ok(self.fs.inner.entry(loc)?.links),
+        }
+    }
+
+    /// The entry of an existing file, loaded to be written again.
+    fn change_of(&mut self, loc: Loc) -> Result<&mut Changed> {
+        if !self.changed.contains_key(&loc.block) {
+            let inner = &self.fs.inner;
+            let entry = inner.entry(loc)?;
+            if entry.kind == NodeKind::Directory {
+                return Err(Error::IsADirectory { node: loc.node().0 });
+            }
+            let raw = inner.read_at_loc(loc, self.bs)?;
+            self.changed.insert(
+                loc.block,
+                Changed {
+                    links: entry.links,
+                    entry,
+                    raw,
+                    content: None,
+                    times: NewTimes::default(),
+                },
+            );
+        }
+        self.changed
+            .get_mut(&loc.block)
+            .ok_or(Error::NotFound { node: loc.node().0 })
+    }
+
+    /// The folder a folder's `..` record names.
+    fn parent_of(&self, at: Loc) -> Result<Loc> {
+        let found = if let Some(d) = self.dirs.get(&at.block) {
+            parent_record(&d.data)
+        } else {
+            let inner = &self.fs.inner;
+            let entry = inner.entry(at)?;
+            let n = usize::try_from(entry.size.min(1024)).unwrap_or(0);
+            let mut head = vec![0u8; n];
+            inner.content(&entry)?.read_at(0, &mut head)?;
+            parent_record(&head)
+        };
+        found.ok_or(Error::NotFound { node: at.node().0 })
+    }
+
+    /// Is `at` the folder `folder` or inside it?
+    fn is_inside(&self, mut at: Loc, folder: Loc) -> Result<bool> {
+        for _ in 0..4096 {
+            if at == folder {
+                return Ok(true);
+            }
+            let up = self.parent_of(at)?;
+            if up == at {
+                return Ok(false);
+            }
+            at = up;
+        }
+        Err(Error::unsupported("folders nested too deep"))
+    }
+
+    /// Takes the name `name` out of `parent`: a file with other names keeps
+    /// its entry (written again with one link less); a file with no name left
+    /// and an empty folder lose their virtual blocks. The folder is written
+    /// again without the record.
+    ///
+    /// A refusal (no such name, a folder that is not empty) leaves the change
+    /// list as it was.
+    pub fn remove(&mut self, parent: NodeId, name: &str) -> Result<()> {
+        let parent = self.virtual_loc(parent)?;
+        let rec = find_record(&self.dir(parent)?.data, name).ok_or(Error::NotFound {
+            node: parent.node().0,
+        })?;
+        let target = rec.target;
+        if target.part != self.vpart || !self.live(target.block) {
+            return Err(Error::unsupported("a name that leads outside the volume"));
+        }
+        let is_dir = rec.flags & 0x02 != 0;
+        if is_dir {
+            if !self.dir(target)?.names.is_empty() {
+                return Err(Error::NotEmpty);
+            }
+            if let Some(gone) = self.dirs.remove(&target.block) {
+                for b in gone.old_blocks {
+                    self.unmap(b);
+                }
+            }
+            self.unmap(target.block);
+            self.folders = self.folders.saturating_sub(1);
+        } else {
+            if !self.new_files.contains_key(&target.block) {
+                let links = self.links_of(target)?;
+                if links <= 1 {
+                    self.changed.remove(&target.block);
+                    self.unmap(target.block);
+                } else {
+                    self.change_of(target)?.links = links.saturating_sub(1);
+                }
+            }
+            self.new_files.remove(&target.block);
+            self.files = self.files.saturating_sub(1);
+        }
+        let p = self.dir(parent)?;
+        cut(&mut p.data, &rec)?;
+        p.names.remove(&key(&rec.name));
+        if is_dir {
+            p.links = p.links.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    /// New content for the file `node`: its data goes after the disc's last
+    /// sector and its entry again, under the same virtual block, so every
+    /// name it has keeps leading to it.
+    pub fn overwrite(
+        &mut self,
+        node: NodeId,
+        source: Arc<dyn BlockSource>,
+        len: u64,
+        times: &NewTimes,
+    ) -> Result<()> {
+        let loc = self.virtual_loc(node)?;
+        let staged = self.shape(len, 0)?;
+        if let Some(f) = self.new_files.get_mut(&loc.block) {
+            let count = staged;
+            f.source = source;
+            f.len = len;
+            f.count = count;
+            f.times = *times;
+            return Ok(());
+        }
+        let ea = self.change_of(loc)?.entry.ea_len;
+        let count = self.shape(len, usize::try_from(ea).unwrap_or(0))?;
+        let c = self.change_of(loc)?;
+        c.content = Some(Content { source, len, count });
+        c.times = *times;
+        Ok(())
+    }
+
+    /// Renames or moves the name `old_name` of `old_parent` to `new_name` in
+    /// `new_parent`. The record moves with its target and unique ID; a moved
+    /// folder's `..` record and both parents' link counts follow. Refused:
+    /// a name that exists, a folder into itself or below itself, a file with
+    /// several names (remove one of them instead; Julian, e1211150435dc1).
+    ///
+    /// A refusal leaves the change list as it was.
+    pub fn rename(
+        &mut self,
+        old_parent: NodeId,
+        old_name: &str,
+        new_parent: NodeId,
+        new_name: &str,
+    ) -> Result<()> {
+        let op = self.virtual_loc(old_parent)?;
+        let np = self.virtual_loc(new_parent)?;
+        super::UdfWrite::valid_name(new_name)?;
+        let rec = find_record(&self.dir(op)?.data, old_name)
+            .ok_or(Error::NotFound { node: op.node().0 })?;
+        let target = rec.target;
+        if target.part != self.vpart || !self.live(target.block) {
+            return Err(Error::unsupported("a name that leads outside the volume"));
+        }
+        let is_dir = rec.flags & 0x02 != 0;
+        if !is_dir && !self.new_files.contains_key(&target.block) && self.links_of(target)? > 1 {
+            return Err(Error::unsupported(
+                "a file with several names: renaming it is refused, remove one name instead",
+            ));
+        }
+        let (same, key_old, key_new) = (op == np, key(&rec.name), fold(new_name));
+        if self.dir(np)?.names.contains(&key_new) && !(same && key_old == key_new) {
+            return Err(Error::AlreadyExists {
+                name: new_name.to_owned(),
+            });
+        }
+        if is_dir && !same && self.is_inside(np, target)? {
+            return Err(Error::unsupported("a folder cannot move into itself"));
+        }
+        let cs0 = super::UdfWrite::cs0(new_name);
+        let moved = if cs0 == rec.name {
+            // A move: the record as it is, implementation use and all.
+            let from = self.dir(op)?;
+            from.data
+                .get(rec.pos..rec.pos.saturating_add(rec.total))
+                .map(<[u8]>::to_vec)
+                .ok_or_else(too_big)?
+        } else {
+            record(
+                &self.template,
+                self.bs,
+                &cs0,
+                if is_dir { 0x02 } else { 0 },
+                target,
+                u64::from(rec.unique),
+            )
+        };
+        if is_dir && !same {
+            let unique = u32::try_from(self.dir(np)?.unique & 0xFFFF_FFFF).unwrap_or(0);
+            retarget_parent(&mut self.dir(target)?.data, np, unique)?;
+        }
+        let from = self.dir(op)?;
+        cut(&mut from.data, &rec)?;
+        from.names.remove(&key_old);
+        if is_dir && !same {
+            from.links = from.links.saturating_sub(1);
+        }
+        let to = self.dir(np)?;
+        to.data.extend_from_slice(&moved);
+        to.names.insert(key_new);
+        if is_dir && !same {
+            to.links = to.links.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// A second name for the file `target` in `parent`: what a disc made by
+    /// another system can hold, for the tests of `remove` and `rename`.
+    #[cfg(test)]
+    pub(super) fn link_for_tests(
+        &mut self,
+        parent: NodeId,
+        name: &str,
+        target: NodeId,
+    ) -> Result<()> {
+        let parent = self.virtual_loc(parent)?;
+        let target = self.virtual_loc(target)?;
+        let unique = self.dir(parent)?.unique;
+        let fid = self.fid(name, false, target, unique);
+        let c = self.change_of(target)?;
+        c.links = c.links.saturating_add(1);
+        let p = self.dir(parent)?;
+        p.data.extend_from_slice(&fid);
+        p.names.insert(fold(name));
+        self.files = self.files.saturating_add(1);
+        Ok(())
     }
 
     /// The plan for everything recorded. Fails, writing nothing, when it does
@@ -530,7 +838,7 @@ impl UdfAppend {
                 })
         };
         let files = std::mem::take(&mut self.new_files);
-        for f in &files {
+        for f in files.values() {
             let mut at = 0u32;
             if f.count > 0 {
                 at = phys(cursor)?;
@@ -570,6 +878,57 @@ impl UdfAppend {
                 },
             )?;
             self.set_entry_slot(f.virt, cursor)?;
+            items.push(PlanItem::Bytes {
+                sector: cursor,
+                data: entry,
+            });
+            cursor = cursor.saturating_add(1);
+        }
+        for (virt, c) in std::mem::take(&mut self.changed) {
+            let Some(new) = &c.content else {
+                self.set_entry_slot(virt, cursor)?;
+                items.push(PlanItem::Bytes {
+                    sector: cursor,
+                    data: relink_entry(&c.raw, &c.entry, bsu, virt, c.links)?,
+                });
+                cursor = cursor.saturating_add(1);
+                continue;
+            };
+            let mut at = 0u32;
+            if new.count > 0 {
+                at = phys(cursor)?;
+                phys(cursor.saturating_add(u64::from(new.count).saturating_sub(1)))?;
+                items.push(PlanItem::Source {
+                    sector: cursor,
+                    source: Arc::clone(&new.source),
+                    offset: 0,
+                    len: new.len,
+                });
+                cursor = cursor.saturating_add(u64::from(new.count));
+            }
+            let (form, area) = if new.count == 0 && new.len > 0 {
+                let mut data = vec![0u8; usize::try_from(new.len).map_err(|_| too_big())?];
+                new.source.read_at(0, &mut data)?;
+                (AdForm::Embedded, data)
+            } else {
+                (
+                    AdForm::Long,
+                    long_extents(self.under, at, new.count, new.len, bs)?,
+                )
+            };
+            let entry = patch_entry(
+                &c.raw,
+                &c.entry,
+                bsu,
+                virt,
+                c.links,
+                new.len,
+                new.count,
+                form,
+                &area,
+                Some(&c.times),
+            )?;
+            self.set_entry_slot(virt, cursor)?;
             items.push(PlanItem::Bytes {
                 sector: cursor,
                 data: entry,
@@ -654,9 +1013,9 @@ impl UdfAppend {
                         times: &d.times,
                     },
                 )?,
-                Some((old, raw)) => {
-                    patch_entry(raw, old, bsu, d.virt, d.links, size, count, form, &area)?
-                }
+                Some((old, raw)) => patch_entry(
+                    raw, old, bsu, d.virt, d.links, size, count, form, &area, None,
+                )?,
             };
             self.set_entry_slot(d.virt, cursor)?;
             items.push(PlanItem::Bytes {
@@ -792,6 +1151,137 @@ fn folder_names(data: &[u8]) -> HashSet<String> {
         pos = pos.saturating_add(total);
     }
     names
+}
+
+/// The key `names` holds for a record's name (CS0 bytes).
+fn key(raw: &[u8]) -> String {
+    fold(&crate::osta(raw).replace(['/', '\0'], "_"))
+}
+
+/// The length of the record whose head is `head`.
+fn rec_len(head: &[u8]) -> usize {
+    let l_fi = usize::from(head.get(19).copied().unwrap_or(0));
+    let l_iu = usize::from(le16(head, 36).unwrap_or(0));
+    38usize
+        .saturating_add(l_iu)
+        .saturating_add(l_fi)
+        .saturating_add(3)
+        & !3
+}
+
+/// Every record of a folder that is not marked deleted.
+fn records(data: &[u8]) -> Vec<Rec> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(head) = data.get(pos..pos.saturating_add(38)) {
+        let total = rec_len(head);
+        let flags = head.get(18).copied().unwrap_or(0);
+        let l_fi = usize::from(head.get(19).copied().unwrap_or(0));
+        let l_iu = usize::from(le16(head, 36).unwrap_or(0));
+        let from = pos.saturating_add(38).saturating_add(l_iu);
+        let Some(name) = data.get(from..from.saturating_add(l_fi)) else {
+            break;
+        };
+        if flags & 0x04 == 0 {
+            out.push(Rec {
+                pos,
+                total,
+                flags,
+                target: Loc {
+                    part: le16(head, 28).unwrap_or(0),
+                    block: crate::le32(head, 24).unwrap_or(0),
+                },
+                unique: crate::le32(head, 32).unwrap_or(0),
+                name: name.to_vec(),
+            });
+        }
+        pos = pos.saturating_add(total);
+    }
+    out
+}
+
+/// The record that names `name` (not the parent record).
+fn find_record(data: &[u8], name: &str) -> Option<Rec> {
+    let want = fold(name);
+    records(data)
+        .into_iter()
+        .find(|r| r.flags & 0x08 == 0 && key(&r.name) == want)
+}
+
+/// The folder the parent record names.
+fn parent_record(data: &[u8]) -> Option<Loc> {
+    records(data)
+        .into_iter()
+        .find(|r| r.flags & 0x08 != 0)
+        .map(|r| r.target)
+}
+
+/// Points the parent record at `to`.
+fn retarget_parent(data: &mut [u8], to: Loc, unique: u32) -> Result<()> {
+    let rec = records(data)
+        .into_iter()
+        .find(|r| r.flags & 0x08 != 0)
+        .ok_or_else(|| Error::unsupported("a folder without a parent record"))?;
+    put(data, rec.pos.saturating_add(24), &to.block.to_le_bytes());
+    put(data, rec.pos.saturating_add(28), &to.part.to_le_bytes());
+    put(data, rec.pos.saturating_add(32), &unique.to_le_bytes());
+    Ok(())
+}
+
+/// Takes the record out of a folder's bytes.
+fn cut(data: &mut Vec<u8>, rec: &Rec) -> Result<()> {
+    let end = rec.pos.saturating_add(rec.total);
+    if end > data.len() {
+        return Err(too_big());
+    }
+    data.drain(rec.pos..end);
+    Ok(())
+}
+
+/// A folder's records without the ones marked deleted (anything after the
+/// last whole record is kept as it is).
+fn drop_deleted(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut pos = 0usize;
+    while let Some(head) = data.get(pos..pos.saturating_add(38)) {
+        let Some(rec) = data.get(pos..pos.saturating_add(rec_len(head))) else {
+            break;
+        };
+        if head.get(18).copied().unwrap_or(0) & 0x04 == 0 {
+            out.extend_from_slice(rec);
+        }
+        pos = pos.saturating_add(rec.len());
+    }
+    if let Some(rest) = data.get(pos..) {
+        out.extend_from_slice(rest);
+    }
+    out
+}
+
+/// An existing entry written again with another link count (everything else,
+/// the allocation descriptors included, as it was).
+fn relink_entry(raw: &[u8], old: &Entry, bs: usize, block: u32, links: u16) -> Result<Vec<u8>> {
+    let (header, l_ad_at) = if old.extended {
+        (216usize, 212usize)
+    } else {
+        (176, 172)
+    };
+    let l_ad = usize::try_from(crate::le32(raw, l_ad_at).unwrap_or(0)).unwrap_or(usize::MAX);
+    let used = header
+        .saturating_add(usize::try_from(old.ea_len).unwrap_or(0))
+        .saturating_add(l_ad);
+    let Some(body) = raw.get(..used).filter(|_| used <= bs) else {
+        return Err(Error::unsupported(
+            "an entry whose descriptor spans more than one block",
+        ));
+    };
+    let mut buf = vec![0u8; bs];
+    put(&mut buf, 0, body);
+    put(&mut buf, 48, &links.to_le_bytes());
+    if let Some(desc) = buf.get_mut(..used) {
+        tag::seal(desc, block);
+    }
+    Ok(buf)
 }
 
 /// A name record, not yet sealed.
@@ -966,9 +1456,10 @@ fn entry_bytes(template: &[u8], bs: usize, extended: bool, f: &Fields<'_>) -> Re
     Ok(buf)
 }
 
-/// An existing folder's entry with its new content, links and size: its
-/// other fields (dates of creation, permissions, owner, unique ID, extended
-/// attributes) are kept as they are.
+/// An existing entry with its new content, links and size: its other fields
+/// (permissions, owner, unique ID, extended attributes, and the date of
+/// creation unless `times` gives one) are kept as they are. The modified date
+/// is `times`' or now.
 #[allow(clippy::too_many_arguments)]
 fn patch_entry(
     raw: &[u8],
@@ -980,6 +1471,7 @@ fn patch_entry(
     count: u32,
     form: AdForm,
     area: &[u8],
+    times: Option<&NewTimes>,
 ) -> Result<Vec<u8>> {
     let (header, lbr_at, mod_at, l_ad_at) = if old.extended {
         (216usize, 72usize, 92usize, 212usize)
@@ -1008,7 +1500,14 @@ fn patch_entry(
         put(&mut buf, 64, &size.to_le_bytes());
     }
     put(&mut buf, lbr_at, &u64::from(count).to_le_bytes());
-    put(&mut buf, mod_at, &timestamp_now());
+    put(
+        &mut buf,
+        mod_at,
+        &times.map_or_else(timestamp_now, |t| timestamp_of(t.modified)),
+    );
+    if let (true, Some(created)) = (old.extended, times.and_then(|t| t.created)) {
+        put(&mut buf, 104, &timestamp_of(Some(created)));
+    }
     put(
         &mut buf,
         l_ad_at,
