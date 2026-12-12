@@ -984,7 +984,6 @@ fn creating_many_files_is_not_quadratic() {
         start.elapsed().as_secs_f64()
     };
     let (small, large) = (time(300), time(2400));
-    eprintln!("300 creates {small:.3} s, 2400 creates {large:.3} s");
     assert!(
         large < small * 8.0 * 3.0 + 0.5,
         "300 creates took {small:.3} s, 2400 took {large:.3} s"
