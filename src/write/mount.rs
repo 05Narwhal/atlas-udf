@@ -249,6 +249,12 @@ pub(super) struct State {
     pub(super) poisoned: bool,
     /// The folder that holds each named entry.
     pub(super) parents: std::collections::HashMap<Loc, Loc>,
+    /// The folded names of the folders a run of creates went through (a tree
+    /// copy visits a few at a time), for the name check of the creates in a
+    /// row (rule 11: a lookup per create read the whole folder each time).
+    /// Every operation but a create clears it in `begin`; a create keeps it
+    /// and adds its name only when it succeeded.
+    pub(super) names: std::collections::HashMap<Loc, std::collections::HashSet<String>>,
 }
 
 /// A UDF volume mounted writable.
@@ -547,6 +553,7 @@ fn mount_inner(target: Arc<dyn BlockTarget>, packets: bool) -> Result<UdfWrite> 
         scanned: false,
         poisoned: false,
         parents: std::collections::HashMap::new(),
+        names: std::collections::HashMap::new(),
     };
     Ok(UdfWrite {
         fs,
@@ -719,6 +726,7 @@ impl UdfWrite {
                 reason: "an earlier write failed: open the volume again".into(),
             });
         }
+        state.names.clear();
         if state.opened {
             return Ok(());
         }

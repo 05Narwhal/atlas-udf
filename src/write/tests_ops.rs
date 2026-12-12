@@ -968,12 +968,11 @@ fn fixture_hello(image: &str, hello: atlas_fs_core::fs::NodeId) -> Vec<u8> {
 }
 
 /// Rule 11, in-place writer: creating files one by one must not cost more
-/// per file as the folder grows (each create opens and closes the volume and
-/// looks the name up in the folder; the appends and the allocation search
-/// are the other suspects). A quadratic path would take 64 times as
+/// per file as the folder grows. Measured (session 5): the name lookup read the
+/// whole folder per create (1.23 s of 1.29 s for 2400 creates); the folder's
+/// names are now cached for a run of creates (`State::names`). A quadratic path would take 64 times as
 /// long for 8 times the files.
 #[test]
-#[ignore = "rule 11: fails today (300 creates 0.05 s, 2400 creates 2 s); cause not isolated: time append_fid's folder read, alloc_entry's search from the far end and the name lookup first, then drop this ignore"]
 fn creating_many_files_is_not_quadratic() {
     let time = |n: u32| {
         let target = Arc::new(MemTarget::new(fixture("win201.img")));
@@ -984,9 +983,44 @@ fn creating_many_files_is_not_quadratic() {
         volume.close().unwrap();
         start.elapsed().as_secs_f64()
     };
-    let (small, large) = (time(300), time(2400));
+    let (small, large) = (time(300), time(4800));
     assert!(
-        large < small * 8.0 * 3.0 + 0.5,
-        "300 creates took {small:.3} s, 2400 took {large:.3} s"
+        large < small * 16.0 * 3.0 + 0.5,
+        "300 creates took {small:.3} s, 4800 took {large:.3} s"
     );
+}
+
+/// The folder's cached names must follow every operation: a name taken, freed,
+/// renamed in and out, and a second folder.
+#[test]
+fn the_name_cache_follows_every_operation() {
+    use atlas_fs_core::fs::FileSystem;
+    let volume = mount_writable(Arc::new(MemTarget::new(fixture("win201.img")))).unwrap();
+    let w = volume.writer().unwrap();
+    let root = volume.root();
+    let t = Default::default();
+    let make = |parent, name: &str| {
+        w.create_file(parent, name, &mut std::io::empty(), 0, &t, &mut |_| {
+            std::ops::ControlFlow::Continue(())
+        })
+    };
+    let a = make(root, "cache a").unwrap();
+    assert!(make(root, "CACHE A").is_err(), "folded duplicate refused");
+    let sub = w.create_dir(root, "cache dir", &t).unwrap();
+    // The folder cache now belongs to the root again after a create there.
+    let b = make(root, "cache b").unwrap();
+    assert!(make(root, "cache b").is_err());
+    // A name freed by a remove can be taken again.
+    w.remove(a).unwrap();
+    let a2 = make(root, "cache a").unwrap();
+    // A rename out frees the old name and takes the new one in the other folder.
+    w.rename(b, sub, "moved b").unwrap();
+    assert!(make(sub, "moved b").is_err());
+    make(root, "cache b").unwrap();
+    assert!(make(root, "cache b").is_err());
+    // A rename in place.
+    w.rename(a2, root, "cache c").unwrap();
+    make(root, "cache a").unwrap();
+    assert!(make(root, "cache c").is_err());
+    assert!(volume.check().unwrap().is_clean());
 }

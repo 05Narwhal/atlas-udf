@@ -47,10 +47,14 @@ struct Volume {
 fn volumes() -> &'static [Volume] {
     static V: OnceLock<Vec<Volume>> = OnceLock::new();
     V.get_or_init(|| {
-        let packed: [&[u8]; 3] = [
+        // The last two are sparable (CD-RW and DVD-RW packets): the writer
+        // wraps them in a packet target itself.
+        let packed: [&[u8]; 5] = [
             include_bytes!("../../fixtures/hd102-512.img.zst"),
             include_bytes!("../../fixtures/hd201-2048.img.zst"),
             include_bytes!("../../fixtures/win250.img.zst"),
+            include_bytes!("../../fixtures/cdrw-empty.img.zst"),
+            include_bytes!("../../fixtures/dvdrw-empty.img.zst"),
         ];
         packed
             .iter()

@@ -143,7 +143,16 @@ fn outside_cut_images() {
         ("hd201-2048.img", 2048, false),
         ("win250.img", 512, true),
         ("win102.img", 2048, true),
+        // Sparable (packet-written) volumes, 64 MiB each: run them with
+        // `ATLAS_UDF_OUTSIDE_ONLY=<operation>` so the output stays small.
+        ("cdrw-empty.img", 2048, false),
+        ("dvdrw-empty.img", 2048, false),
     ] {
+        // `ATLAS_UDF_OUTSIDE_IMAGE=<part of the name>` runs just those images.
+        if std::env::var("ATLAS_UDF_OUTSIDE_IMAGE").is_ok_and(|only| !image.contains(&only)) {
+            continue;
+        }
+        let sparable = image.ends_with("rw-empty.img");
         let name = image.trim_end_matches(".img");
         let base_bytes = || {
             let whole = whole_partition
@@ -196,7 +205,9 @@ fn outside_cut_images() {
                     &mut |after, bytes: &[u8]| {
                         seen += 1;
                         // The first four, then every 7th, up to six per mode.
-                        if !(seen <= 4 || seen.is_multiple_of(7)) || wanted.len() >= 6 {
+                        if !(seen <= 4 || seen.is_multiple_of(7))
+                            || wanted.len() >= if sparable { 3 } else { 6 }
+                        {
                             return Ok(());
                         }
                         wanted.insert(after);

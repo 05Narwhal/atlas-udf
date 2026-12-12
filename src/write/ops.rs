@@ -30,6 +30,13 @@ const CHUNK: usize = 1 << 20;
 /// The longest name stored, in bytes of its CS0 form.
 const MAX_NAME: usize = 255;
 
+type NameCache = std::collections::HashMap<Loc, std::collections::HashSet<String>>;
+
+/// A name folded the way a lookup compares names.
+fn fold_name(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).collect()
+}
+
 pub(super) fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
     if let Some(dest) = buf.get_mut(at..at.saturating_add(bytes.len())) {
         dest.copy_from_slice(bytes);
@@ -878,6 +885,39 @@ impl UdfWrite {
         Ok(self.fs.lookup(folder.node(), name)?.is_some())
     }
 
+    /// After a create that succeeded: the folders' cached names (taken before
+    /// `begin` cleared them) come back, the created name added to its folder's.
+    fn keep_names(state: &mut State, mut kept: NameCache, folder: Loc, name: &str) {
+        if let Some(set) = kept.get_mut(&folder) {
+            set.insert(fold_name(name));
+        }
+        // A tree copy visits few folders at a time; a bound keeps the map small.
+        if kept.len() <= 64 {
+            state.names = kept;
+        }
+    }
+
+    /// Whether `name` (folded, as `lookup` does) is in the folder, through the
+    /// folder's cached names: the folder is read once for a run of creates.
+    fn exists_cached(&self, folder: Loc, name: &str) -> Result<bool> {
+        let want = fold_name(name);
+        let mut guard = self.state();
+        if let Some(set) = guard.names.get(&folder) {
+            return Ok(set.contains(&want));
+        }
+        let mut set = std::collections::HashSet::new();
+        let mut walker = self.fs.folder(folder.node())?;
+        while let Some(fid) = walker.next_fid()? {
+            set.insert(fold_name(&fid.name));
+        }
+        let found = set.contains(&want);
+        if guard.names.len() >= 64 {
+            guard.names.clear();
+        }
+        guard.names.insert(folder, set);
+        Ok(found)
+    }
+
     fn folder_loc(&self, node: NodeId) -> Result<Loc> {
         let loc =
             Loc::from_node(node).ok_or_else(|| Error::unsupported("a node of another volume"))?;
@@ -891,7 +931,7 @@ impl UdfWrite {
     pub(super) fn do_check_name(&self, parent: NodeId, name: &str) -> Result<()> {
         Self::valid_name(name)?;
         let folder = self.folder_loc(parent)?;
-        if self.exists(folder, name)? {
+        if self.exists_cached(folder, name)? {
             return Err(Error::AlreadyExists {
                 name: name.to_owned(),
             });
@@ -904,6 +944,11 @@ impl UdfWrite {
         let folder = self.folder_loc(parent)?;
         let mut guard = self.state();
         let state = &mut *guard;
+        let mut kept = if state.scanned {
+            std::mem::take(&mut state.names)
+        } else {
+            Default::default()
+        };
         self.begin(state)?;
         self.require_live(state, folder)?;
         let (_, home) = self.homes(state)?;
@@ -946,6 +991,7 @@ impl UdfWrite {
         self.commit_counts(state, result, loc, folder, &[run], |s| {
             s.folders = s.folders.saturating_add(1);
         })?;
+        Self::keep_names(state, std::mem::take(&mut kept), folder, name);
         Ok(loc.node())
     }
 
@@ -1053,6 +1099,11 @@ impl UdfWrite {
         let folder = self.folder_loc(parent)?;
         let mut guard = self.state();
         let state = &mut *guard;
+        let mut kept = if state.scanned {
+            std::mem::take(&mut state.names)
+        } else {
+            Default::default()
+        };
         self.begin(state)?;
         self.require_live(state, folder)?;
         let (data_part, home) = self.homes(state)?;
@@ -1117,6 +1168,7 @@ impl UdfWrite {
         self.commit_counts(state, result, loc, folder, &undo, |s| {
             s.files = s.files.saturating_add(1);
         })?;
+        Self::keep_names(state, std::mem::take(&mut kept), folder, name);
         Ok(loc.node())
     }
 

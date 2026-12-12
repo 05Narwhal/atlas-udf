@@ -34,3 +34,10 @@ path = "fuzz_targets/udf_write.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "udf_append"
+path = "fuzz_targets/udf_append.rs"
+test = false
+doc = false
+bench = false
