@@ -17,9 +17,7 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use atlas_fs_core::error::Result;
-use atlas_fs_core::fs::{
-    DirBatch, DirProgress, FileSystem, NewTimes, NodeId, NodeKind,
-};
+use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem, NewTimes, NodeId, NodeKind};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
 use libfuzzer_sys::fuzz_target;
 
@@ -78,7 +76,11 @@ fn crc16(data: &[u8]) -> u16 {
     for &b in data {
         crc ^= u16::from(b) << 8;
         for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
         }
     }
     crc
@@ -262,7 +264,10 @@ fuzz_target!(|data: &[u8]| {
             _ => w.check_name(a, name),
         };
         if std::env::var_os("UDF_FUZZ_TRACE").is_some() {
-            eprintln!("op {kind} {name:?} len {len} on {a:?} {ak:?} -> {:?}", result.as_ref().err().map(|e| e.to_string()));
+            eprintln!(
+                "op {kind} {name:?} len {len} on {a:?} {ak:?} -> {:?}",
+                result.as_ref().err().map(|e| e.to_string())
+            );
             if let Ok(r) = w.check() {
                 if !r.is_clean() {
                     eprintln!("   NOT CLEAN: {:?}", r.problems);

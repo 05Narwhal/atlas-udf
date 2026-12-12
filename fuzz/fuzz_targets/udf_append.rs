@@ -66,7 +66,10 @@ fn volumes() -> &'static [Volume] {
                     .rposition(|c| c.iter().any(|b| *b != 0))
                     .unwrap() as u64;
                 let descriptors = (0..=last as usize)
-                    .filter(|s| bytes.len() >= s * SECTOR + 16 && tag_ok(&bytes[s * SECTOR..s * SECTOR + 16]))
+                    .filter(|s| {
+                        bytes.len() >= s * SECTOR + 16
+                            && tag_ok(&bytes[s * SECTOR..s * SECTOR + 16])
+                    })
                     .map(|s| s as u64)
                     .collect();
                 bytes.resize(DISC.max(bytes.len()), 0);
@@ -85,7 +88,11 @@ fn crc16(data: &[u8]) -> u16 {
     for &b in data {
         crc ^= u16::from(b) << 8;
         for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
         }
     }
     crc
@@ -152,7 +159,10 @@ impl BlockTarget for Overlay {
             let mut piece = Box::new([0u8; SECTOR]);
             self.read_at(at - within as u64, &mut piece[..])?;
             piece[within..within + n].copy_from_slice(&buf[done..done + n]);
-            self.pieces.lock().unwrap().insert(at / SECTOR as u64, piece);
+            self.pieces
+                .lock()
+                .unwrap()
+                .insert(at / SECTOR as u64, piece);
             done += n;
         }
         Ok(())
@@ -266,7 +276,12 @@ fuzz_target!(|data: &[u8]| {
     let mut known: Vec<Known> = Vec::new();
     walk(a.volume(), root, &mut known, 0);
     let mut folders = vec![root];
-    folders.extend(known.iter().filter(|k| k.3 == NodeKind::Directory).map(|k| k.2));
+    folders.extend(
+        known
+            .iter()
+            .filter(|k| k.3 == NodeKind::Directory)
+            .map(|k| k.2),
+    );
     let mut ops = 0;
     while input.more() && ops < MAX_OPS {
         ops += 1;
@@ -274,7 +289,8 @@ fuzz_target!(|data: &[u8]| {
         let folder = folders[usize::from(input.byte()) % folders.len()];
         let other = folders[usize::from(input.byte()) % folders.len()];
         let name = NAMES[usize::from(input.byte()) % NAMES.len()];
-        let pick = (!known.is_empty()).then(|| known[usize::from(input.byte()) % known.len()].clone());
+        let pick =
+            (!known.is_empty()).then(|| known[usize::from(input.byte()) % known.len()].clone());
         let len = match input.byte() % 4 {
             0 => 0,
             1 => 1,
@@ -283,7 +299,8 @@ fuzz_target!(|data: &[u8]| {
         };
         match kind {
             0 => {
-                if let Ok(n) = a.create_file(folder, name, Arc::new(Repeat(len, 0x5A)), len, &times) {
+                if let Ok(n) = a.create_file(folder, name, Arc::new(Repeat(len, 0x5A)), len, &times)
+                {
                     known.push((folder, name.to_owned(), n, NodeKind::File));
                 }
             }
