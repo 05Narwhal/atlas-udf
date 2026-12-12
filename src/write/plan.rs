@@ -183,6 +183,21 @@ impl AppendPlan {
         Ok(())
     }
 
+    /// As [`AppendPlan::write_to`], then cuts or grows the image to end at
+    /// the plan's last sector (grown first when the plan reaches past its
+    /// end, as the second plan on an image that ends at its VAT does): a write-once image ends at its VAT (the
+    /// kernel and `udfinfo` look for the VAT in the last sector). Fails on a
+    /// target that cannot change its length.
+    pub fn write_image(&self, target: &dyn BlockTarget) -> Result<()> {
+        let end = self.end_sector.saturating_mul(u64::from(self.sector_size));
+        if target.len() < end {
+            target.set_len(end)?;
+        }
+        self.write_to(target)?;
+        target.set_len(end)?;
+        target.flush()
+    }
+
     /// Writes the plan to an image at the offsets a drive would get, a flush
     /// before the commit.
     pub fn write_to(&self, target: &dyn BlockTarget) -> Result<()> {

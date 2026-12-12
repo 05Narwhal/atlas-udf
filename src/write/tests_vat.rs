@@ -535,3 +535,36 @@ fn a_table_of_many_blocks_and_a_big_folder() {
         vat_after
     );
 }
+
+/// `write_image` leaves the image ending at the VAT, and the volume opens
+/// from the image alone (no hint: the end of the source is the last
+/// recorded sector), twice over.
+#[test]
+fn an_image_written_with_write_image_ends_at_its_vat() {
+    for image in ["cdr.img", "vat-bdr-2.60.img"] {
+        let (bytes, last) = disc(image);
+        let end = bytes.len() as u64 / 2048;
+        let target = Arc::new(MemTarget::new(bytes));
+        let plan = first_plan(&target, last, end);
+        plan.write_image(&*target).unwrap();
+        assert_eq!(target.len(), plan.end_sector * 2048, "{image}");
+        let udf = mount_with(Arc::new(MemSource::new(target.snapshot())), None)
+            .unwrap()
+            .0;
+        assert!(
+            udf.lookup(udf.root(), "atlas").unwrap().is_some(),
+            "{image}"
+        );
+        let mut a =
+            mount_append(target.clone(), plan.end_sector - 1, plan.end_sector, end).unwrap();
+        let root = a.volume().root();
+        a.create_dir(root, "more", &NewTimes::default()).unwrap();
+        let plan2 = a.plan().unwrap();
+        plan2.write_image(&*target).unwrap();
+        assert_eq!(target.len(), plan2.end_sector * 2048, "{image}");
+        let udf = mount_with(Arc::new(MemSource::new(target.snapshot())), None)
+            .unwrap()
+            .0;
+        assert!(udf.lookup(udf.root(), "more").unwrap().is_some(), "{image}");
+    }
+}
