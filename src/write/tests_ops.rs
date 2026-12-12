@@ -1024,3 +1024,42 @@ fn the_name_cache_follows_every_operation() {
     assert!(make(root, "cache c").is_err());
     assert!(volume.check().unwrap().is_clean());
 }
+
+/// Rule 11 again, for files that own data blocks (the many-files operation's
+/// 16-byte files lie inside their entries): the data search and the entry
+/// search must not grow with the blocks already used either. (A folder that
+/// grows beside such files ends with more extents than its entry holds past
+/// about 1300 names with data: 1600 fail; an open item, so the count stays at
+/// 1200.)
+#[test]
+fn creating_many_files_with_data_is_not_quadratic() {
+    let time = |n: u32| {
+        let target = Arc::new(MemTarget::new(fixture("cdrw-empty.img")));
+        let volume = mount_writable(target).unwrap();
+        let mut steps = vec![ops::Step::Folder("many".into())];
+        steps.extend((0..n).map(|i| {
+            ops::Step::Create(
+                format!("many/file {i:05}"),
+                ops::Data {
+                    len: 3000,
+                    seed: u64::from(i),
+                },
+            )
+        }));
+        let op = Op {
+            name: "many-files-with-data",
+            setup: vec![],
+            steps,
+            heavy: true,
+        };
+        let start = std::time::Instant::now();
+        op.run(&volume).unwrap();
+        volume.close().unwrap();
+        start.elapsed().as_secs_f64()
+    };
+    let (small, large) = (time(150), time(1200));
+    assert!(
+        large < small * 8.0 * 3.0 + 0.5,
+        "150 creates with data took {small:.3} s, 1200 took {large:.3} s"
+    );
+}

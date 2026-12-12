@@ -5,6 +5,9 @@
 
 udf_write: sparable volumes (volume bytes 3 and 4: CD-RW and DVD-RW packets).
 udf_append: one undamaged list per write-once image and one damaged one.
+The operation bytes are a starting shape, not exact: udf_append reads the
+"pick" byte only when the tree has a name to pick (never on the blank write-once
+images), so the fixed layouts drift by one byte; the fuzzer mutates them anyway.
 Run from the crate root: python3 fuzz/make_seeds.py
 """
 import os
