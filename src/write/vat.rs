@@ -34,7 +34,7 @@ use super::plan::{AppendPlan, PlanItem};
 use super::scan::Scan;
 use super::tag;
 use crate::{
-    AdForm, Entry, Loc, PartMap, TAG_EFE, TAG_FE, TAG_FID, Udf, VAT_HEADER, le16, le32, mount_with,
+    AdForm, Entry, Loc, PartMap, TAG_EFE, TAG_FE, TAG_FID, Udf, VAT_HEADER, le16, mount_with,
 };
 
 /// The longest extent of one allocation descriptor, in bytes (30 bits).
@@ -122,7 +122,7 @@ pub fn mount_append(
         ));
     };
     let bs = inner.bs;
-    if bs == 0 || !start.is_multiple_of(bs) || next_writable < last_recorded {
+    if bs == 0 || !start.is_multiple_of(bs) || next_writable <= last_recorded {
         return Err(Error::unsupported("an append position before the VAT"));
     }
     let part_start = start.checked_div(bs).unwrap_or(0);
@@ -754,7 +754,6 @@ fn patch_entry(
         &u32::try_from(area.len()).unwrap_or(0).to_le_bytes(),
     );
     put(&mut buf, keep, area);
-    let _ = le32(raw, 0);
     if let Some(desc) = buf.get_mut(..used) {
         tag::seal(desc, block);
     }

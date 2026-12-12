@@ -14,7 +14,7 @@ use atlas_fs_core::testkit::ops::{self, Data, Op, Step};
 
 use super::mount_append;
 use super::tests_ops::fixture;
-use crate::{Loc, PartMap, mount_recorded, mount_with};
+use crate::{PartMap, mount_recorded, mount_with};
 
 /// A file's bytes, from the test kit's pattern.
 pub(super) struct DataSource(pub Data);
@@ -127,7 +127,6 @@ fn appended_files_and_folders_read_back() {
         let udf = mount_recorded(Arc::new(MemSource::new(after)), plan.end_sector - 1).unwrap();
         let diffs = ops::verify(&udf, &op.after(), false, &[]);
         assert!(diffs.is_empty(), "{image}: {diffs:?}");
-        let _ = Loc { part: 0, block: 0 };
     }
 }
 
@@ -362,4 +361,16 @@ fn vat_outside_images() {
         )
         .unwrap();
     }
+}
+
+/// The plan never starts on the old VAT's entry: the commit point of the
+/// disc as it is.
+#[test]
+fn a_plan_may_not_start_on_the_old_vat() {
+    let (bytes, last) = disc("cdr.img");
+    let end = bytes.len() as u64 / 2048;
+    let target = Arc::new(MemTarget::new(bytes));
+    assert!(mount_append(target.clone(), last, last, end).is_err());
+    assert!(mount_append(target.clone(), last, last - 1, end).is_err());
+    assert!(mount_append(target, last, last + 1, end).is_ok());
 }
