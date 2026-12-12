@@ -969,10 +969,11 @@ fn fixture_hello(image: &str, hello: atlas_fs_core::fs::NodeId) -> Vec<u8> {
 
 /// Rule 11, in-place writer: creating files one by one must not cost more
 /// per file as the folder grows (each create opens and closes the volume and
-/// looks the name up in the folder). A quadratic path would take 64 times as
+/// looks the name up in the folder; the appends and the allocation search
+/// are the other suspects). A quadratic path would take 64 times as
 /// long for 8 times the files.
 #[test]
-#[ignore = "rule 11: fails today (300 creates 0.05 s, 2400 creates 2 s); the folder name lookup per create is O(folder): cache it, then drop this ignore"]
+#[ignore = "rule 11: fails today (300 creates 0.05 s, 2400 creates 2 s); cause not isolated: time append_fid's folder read, alloc_entry's search from the far end and the name lookup first, then drop this ignore"]
 fn creating_many_files_is_not_quadratic() {
     let time = |n: u32| {
         let target = Arc::new(MemTarget::new(fixture("win201.img")));

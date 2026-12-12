@@ -274,16 +274,8 @@ fn judge(
     old: &[Step],
     new: &[Step],
     ignore: &[String],
-) -> Result<(), String> {
-    let ss = 2048usize;
-    let mut last = first - 1;
-    for s in (first..(bytes.len() / ss) as u64).rev() {
-        let at = usize::try_from(s).unwrap() * ss;
-        if bytes[at..at + ss].iter().any(|&b| b != 0) {
-            last = s;
-            break;
-        }
-    }
+) -> Result<bool, String> {
+    let last = last_written(bytes, first);
     let udf = mount_recorded(Arc::new(MemSource::new(bytes.to_vec())), last)
         .map_err(|e| format!("mount: {e}"))?;
     let is_old = ops::verify(&udf, &tree_after(&[], old), true, ignore).is_empty();
@@ -295,7 +287,32 @@ fn judge(
     if !found.is_empty() {
         return Err(format!("check: {found:?}"));
     }
-    Ok(())
+    Ok(is_new && !is_old)
+}
+
+/// The last sector with anything in it (at or above `first - 1`).
+fn last_written(bytes: &[u8], first: u64) -> u64 {
+    let ss = 2048usize;
+    for s in (first..(bytes.len() / ss) as u64).rev() {
+        let at = usize::try_from(s).unwrap() * ss;
+        if bytes[at..at + ss].iter().any(|&b| b != 0) {
+            return s;
+        }
+    }
+    first - 1
+}
+
+/// What a drive's next append does with a cut disc: the next change list
+/// (here an empty one) puts a fresh VAT after whatever the cut left.
+fn recover(bytes: &[u8], first: u64, end: u64) -> Result<Vec<u8>, String> {
+    let last = last_written(bytes, first);
+    let target = Arc::new(MemTarget::new(bytes.to_vec()));
+    let plan = mount_append(target.clone(), last, last + 1, end)
+        .and_then(|a| a.plan())
+        .map_err(|e| format!("recover: {e}"))?;
+    plan.write_to(&*target)
+        .map_err(|e| format!("recover: {e}"))?;
+    Ok(target.snapshot())
 }
 
 /// A power cut at every write of each kind of change list, all three ways a
@@ -318,8 +335,38 @@ fn every_cut_of_an_overwrite_rename_or_remove_leaves_a_whole_disc() {
                         a.plan()?.write_to(&*target)
                     },
                     &mut |after, bytes: &[u8]| {
-                        judge(bytes, b.last + 1, &base_steps(), &steps, &b.ignore)
-                            .map_err(|e| format!("{e} (after {after} writes)"))
+                        let at = |e: String| format!("{e} (after {after} writes)");
+                        let (old, new) = (base_steps(), &steps);
+                        let first = b.last + 1;
+                        let is_new = judge(bytes, first, &old, new, &b.ignore).map_err(at)?;
+                        // The next append recovers the disc: the same tree.
+                        let again = recover(bytes, first, b.end).map_err(at)?;
+                        let now = judge(&again, first, &old, new, &b.ignore)
+                            .map_err(|e| format!("{e} (recovered, after {after} writes)"))?;
+                        if now != is_new {
+                            return Err(format!(
+                                "recovery changed the tree (after {after} writes)"
+                            ));
+                        }
+                        if let (Ok(dir), CutMode::Fail) =
+                            (std::env::var("ATLAS_UDF_OUTSIDE_DIR"), mode)
+                        {
+                            let none: Vec<Step> = Vec::new();
+                            let steps = if is_new { new } else { &none };
+                            let cut_image =
+                                &again[..usize::try_from((last_written(&again, first) + 1) * 2048)
+                                    .unwrap()];
+                            ops::dump(
+                                std::path::Path::new(&dir),
+                                &format!("x7r-{}-{name}-{after}", image.trim_end_matches(".img")),
+                                "udf",
+                                cut_image,
+                                &tree_after(&base_steps(), steps),
+                                &[],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                        Ok(())
                     },
                 )
                 .unwrap();
@@ -563,5 +610,106 @@ fn vat_ops_outside_images() {
             )
             .unwrap();
         }
+    }
+}
+
+/// A refused operation costs the disc nothing: the folders it looked into
+/// are not written again, so a list of refusals is a plan of the VAT alone,
+/// and a list with refusals among its steps is as long as the same list
+/// without them.
+#[test]
+fn a_refusal_writes_nothing() {
+    let b = base("cdr.img");
+    let target = Arc::new(MemTarget::new(b.bytes.clone()));
+    let times = NewTimes::default();
+    let empty = mount_append(target.clone(), b.last, b.last + 1, b.end)
+        .unwrap()
+        .plan()
+        .unwrap();
+    let refuse = |a: &mut UdfAppend| {
+        let root = a.volume().root();
+        let atlas = find(a.volume(), "atlas").unwrap();
+        let deep = find(a.volume(), "atlas/deep").unwrap();
+        assert!(a.remove(root, "atlas").is_err());
+        assert!(a.remove(root, "nothing").is_err());
+        assert!(a.rename(root, "tiny", root, "empty").is_err());
+        assert!(a.rename(root, "atlas", deep, "atlas").is_err());
+        assert!(a.rename(atlas, "deep", atlas, "one.txt").is_err());
+        assert!(
+            a.overwrite(
+                atlas,
+                Arc::new(DataSource(d(1, 1))),
+                1,
+                &NewTimes::default()
+            )
+            .is_err()
+        );
+        assert!(
+            a.create_file(
+                root,
+                "tiny",
+                Arc::new(DataSource(d(1, 1))),
+                1,
+                &NewTimes::default()
+            )
+            .is_err()
+        );
+    };
+    let mut a = mount_append(target.clone(), b.last, b.last + 1, b.end).unwrap();
+    refuse(&mut a);
+    let refused = a.plan().unwrap();
+    assert_eq!(
+        refused.end_sector, empty.end_sector,
+        "refusals were written"
+    );
+    // Among real steps.
+    let mut a = mount_append(target.clone(), b.last, b.last + 1, b.end).unwrap();
+    let root = a.volume().root();
+    refuse(&mut a);
+    a.create_dir(root, "made", &times).unwrap();
+    refuse(&mut a);
+    let mixed = a.plan().unwrap();
+    let mut a = mount_append(target.clone(), b.last, b.last + 1, b.end).unwrap();
+    a.create_dir(root, "made", &times).unwrap();
+    let clean = a.plan().unwrap();
+    assert_eq!(mixed.end_sector, clean.end_sector);
+}
+
+/// The relinked form for the outside checkers: a file with two names, then
+/// one name removed (its entry written again with one link less).
+#[test]
+#[ignore = "writes images for the outside checkers"]
+fn vat_relinked_outside_images() {
+    let dir = std::path::PathBuf::from(std::env::var("ATLAS_UDF_OUTSIDE_DIR").unwrap());
+    for image in IMAGES {
+        let b = base(image);
+        let target = Arc::new(MemTarget::new(b.bytes.clone()));
+        let mut a = mount_append(target.clone(), b.last, b.last + 1, b.end).unwrap();
+        let root = a.volume().root();
+        let tiny = find(a.volume(), "tiny").unwrap();
+        a.link_for_tests(root, "tiny.lnk", tiny).unwrap();
+        let plan = a.plan().unwrap();
+        plan.write_to(&*target).unwrap();
+        let mut a =
+            mount_append(target.clone(), plan.end_sector - 1, plan.end_sector, b.end).unwrap();
+        a.remove(root, "tiny").unwrap();
+        let plan = a.plan().unwrap();
+        plan.write_to(&*target).unwrap();
+        let bytes = target.snapshot();
+        let cut = bytes[..usize::try_from(plan.end_sector * 2048).unwrap()].to_vec();
+        let steps = [
+            Step::Remove("tiny".into()),
+            Step::Create("tiny.lnk".into(), d(100, 3)),
+        ];
+        let stem = image.trim_end_matches(".img");
+        ops::dump(
+            &dir,
+            &format!("x7l-{stem}"),
+            "udf",
+            &cut,
+            &tree_after(&base_steps(), &steps),
+            &[],
+        )
+        .unwrap();
     }
 }

@@ -106,6 +106,10 @@ struct Dir {
     links: u16,
     unique: u64,
     times: NewTimes,
+    /// Names or counts changed: only such a folder is written again (a
+    /// folder loaded to look something up, or for an operation that was
+    /// refused, costs the disc nothing).
+    dirty: bool,
 }
 
 /// A write-once volume mounted for appending.
@@ -451,6 +455,7 @@ impl UdfAppend {
                     names,
                     old_blocks,
                     old: Some((entry, raw)),
+                    dirty: false,
                 },
             );
         }
@@ -505,9 +510,11 @@ impl UdfAppend {
                 links: 1,
                 unique,
                 times: *times,
+                dirty: true,
             },
         );
         let p = self.dir(parent)?;
+        p.dirty = true;
         p.data.extend_from_slice(&fid);
         p.links = p.links.saturating_add(1);
         p.names.insert(fold(name));
@@ -539,6 +546,7 @@ impl UdfAppend {
         };
         let fid = self.fid(name, false, loc, unique);
         let p = self.dir(parent)?;
+        p.dirty = true;
         p.data.extend_from_slice(&fid);
         p.names.insert(fold(name));
         self.new_files.insert(
@@ -685,6 +693,7 @@ impl UdfAppend {
             self.files = self.files.saturating_sub(1);
         }
         let p = self.dir(parent)?;
+        p.dirty = true;
         cut(&mut p.data, &rec)?;
         p.names.remove(&key(&rec.name));
         if is_dir {
@@ -779,15 +788,19 @@ impl UdfAppend {
         };
         if is_dir && !same {
             let unique = u32::try_from(self.dir(np)?.unique & 0xFFFF_FFFF).unwrap_or(0);
-            retarget_parent(&mut self.dir(target)?.data, np, unique)?;
+            let moved_dir = self.dir(target)?;
+            retarget_parent(&mut moved_dir.data, np, unique)?;
+            moved_dir.dirty = true;
         }
         let from = self.dir(op)?;
+        from.dirty = true;
         cut(&mut from.data, &rec)?;
         from.names.remove(&key_old);
         if is_dir && !same {
             from.links = from.links.saturating_sub(1);
         }
         let to = self.dir(np)?;
+        to.dirty = true;
         to.data.extend_from_slice(&moved);
         to.names.insert(key_new);
         if is_dir && !same {
@@ -812,6 +825,7 @@ impl UdfAppend {
         let c = self.change_of(target)?;
         c.links = c.links.saturating_add(1);
         let p = self.dir(parent)?;
+        p.dirty = true;
         p.data.extend_from_slice(&fid);
         p.names.insert(fold(name));
         self.files = self.files.saturating_add(1);
@@ -940,6 +954,9 @@ impl UdfAppend {
             let Some(mut d) = self.dirs.remove(&key) else {
                 continue;
             };
+            if !d.dirty {
+                continue;
+            }
             let header = if self.extended { 216usize } else { 176 };
             let ea = d
                 .old
