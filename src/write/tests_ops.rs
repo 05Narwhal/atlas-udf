@@ -966,3 +966,27 @@ fn fixture_hello(image: &str, hello: atlas_fs_core::fs::NodeId) -> Vec<u8> {
     atlas_fs_core::io::block::BlockSource::read_at(&*s, 0, &mut b).unwrap();
     b
 }
+
+/// Rule 11, in-place writer: creating files one by one must not cost more
+/// per file as the folder grows (each create opens and closes the volume and
+/// looks the name up in the folder). A quadratic path would take 64 times as
+/// long for 8 times the files.
+#[test]
+#[ignore = "rule 11: fails today (300 creates 0.05 s, 2400 creates 2 s); the folder name lookup per create is O(folder): cache it, then drop this ignore"]
+fn creating_many_files_is_not_quadratic() {
+    let time = |n: u32| {
+        let target = Arc::new(MemTarget::new(fixture("win201.img")));
+        let volume = mount_writable(target).unwrap();
+        let op = ops::many_files(n);
+        let start = std::time::Instant::now();
+        op.run(&volume).unwrap();
+        volume.close().unwrap();
+        start.elapsed().as_secs_f64()
+    };
+    let (small, large) = (time(300), time(2400));
+    eprintln!("300 creates {small:.3} s, 2400 creates {large:.3} s");
+    assert!(
+        large < small * 8.0 * 3.0 + 0.5,
+        "300 creates took {small:.3} s, 2400 took {large:.3} s"
+    );
+}
