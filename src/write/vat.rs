@@ -369,7 +369,7 @@ impl UdfAppend {
                 .checked_sub(part_start)
                 .filter(|&b| b < part_blocks)
                 .and_then(|b| u32::try_from(b).ok())
-                .ok_or_else(|| Error::NoSpace {
+                .ok_or(Error::NoSpace {
                     needed: 0,
                     free: 0,
                     what: "write-once disc is full",

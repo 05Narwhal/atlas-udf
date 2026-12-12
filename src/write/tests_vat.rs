@@ -427,7 +427,13 @@ fn many_plan(
             .unwrap();
         steps.push(Step::Create(format!("many/{name}"), data));
     }
-    eprintln!("{n} creates in {:?}", started.elapsed());
+    // Rule 11: a create is a hash lookup, not a scan of the folder (1000
+    // creates took 1 ms on the build machine; the bound is generous).
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{n} creates took {:?}",
+        started.elapsed()
+    );
     assert!(
         a.create_file(dir, "f00007", Arc::new(DataSource(d(1, 1))), 1, &times)
             .is_err(),
