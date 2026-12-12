@@ -269,6 +269,35 @@ pub fn check_append(source: Arc<dyn BlockSource>, last_recorded: u64) -> Result<
             break;
         }
     }
+    // No two files share a data block.
+    let mut owned = super::scan::Marks::new(&[(under, parts[1].1)]);
+    for loc in &scan.file_entries {
+        let Ok(entry) = inner.entry(*loc) else {
+            continue;
+        };
+        let Ok((list, _)) = super::scan::extents(inner, &entry) else {
+            continue;
+        };
+        for (part, block, extent_len) in list {
+            if part != under {
+                continue;
+            }
+            for i in 0..extent_len.div_ceil(bs) {
+                let at = u32::try_from(u64::from(block).saturating_add(i)).unwrap_or(u32::MAX);
+                if owned.is_marked(under, at) {
+                    report.add(
+                        ProblemKind::Damage,
+                        format!(
+                            "data block {at} belongs to two files (one is the entry at block {})",
+                            loc.block
+                        ),
+                    );
+                    break;
+                }
+                owned.mark(under, at, 1);
+            }
+        }
+    }
     // The header's counts, and the unique IDs.
     if vat.header.len() >= VAT_HEADER {
         let files = crate::le32(&vat.header, 136).unwrap_or(0);
@@ -382,7 +411,7 @@ impl UdfAppend {
     /// Loads `parent` and fails when it already holds `name`.
     fn check_new_name(&mut self, parent: Loc, name: &str) -> Result<()> {
         super::UdfWrite::valid_name(name)?;
-        if self.dir(parent)?.names.contains(name) {
+        if self.dir(parent)?.names.contains(&fold(name)) {
             return Err(Error::AlreadyExists {
                 name: name.to_owned(),
             });
@@ -430,7 +459,7 @@ impl UdfAppend {
         let p = self.dir(parent)?;
         p.data.extend_from_slice(&fid);
         p.links = p.links.saturating_add(1);
-        p.names.insert(name.to_owned());
+        p.names.insert(fold(name));
         self.folders = self.folders.saturating_add(1);
         Ok(loc.node())
     }
@@ -468,7 +497,7 @@ impl UdfAppend {
         let fid = self.fid(name, false, loc, unique);
         let p = self.dir(parent)?;
         p.data.extend_from_slice(&fid);
-        p.names.insert(name.to_owned());
+        p.names.insert(fold(name));
         self.new_files.push(NewFile {
             virt,
             count,
@@ -734,6 +763,12 @@ fn too_big() -> Error {
     Error::unsupported("a change list too large for one append plan")
 }
 
+/// A name as the volume compares them: a name that differs only in case is
+/// the same name (as `Udf::lookup`, and so as X4's writer).
+fn fold(name: &str) -> String {
+    name.chars().flat_map(char::to_lowercase).collect()
+}
+
 /// The names a folder's records hold (deleted records and the parent
 /// record left out).
 fn folder_names(data: &[u8]) -> HashSet<String> {
@@ -751,7 +786,7 @@ fn folder_names(data: &[u8]) -> HashSet<String> {
         if flags & 0x0C == 0 {
             let from = pos.saturating_add(38).saturating_add(l_iu);
             if let Some(raw) = data.get(from..from.saturating_add(l_fi)) {
-                names.insert(crate::osta(raw).replace(['/', '\0'], "_"));
+                names.insert(fold(&crate::osta(raw).replace(['/', '\0'], "_")));
             }
         }
         pos = pos.saturating_add(total);

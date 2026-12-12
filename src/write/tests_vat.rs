@@ -185,6 +185,16 @@ fn a_cut_plan_leaves_the_old_disc_and_a_whole_one_the_new() {
         }
         for k in cuts {
             let cut = prefix(&bytes, &plan, k);
+            let report = super::check_append(
+                Arc::new(MemSource::new(cut.clone())),
+                plan.first_sector + k - 1,
+            )
+            .unwrap_or_else(|e| panic!("{image}: check after {k} sectors: {e}"));
+            assert!(
+                report.is_clean(),
+                "{image}: cut after {k} of {total} sectors: {:?}",
+                report.problems
+            );
             let udf = mount_recorded(Arc::new(MemSource::new(cut)), plan.first_sector + k - 1)
                 .unwrap_or_else(|e| panic!("{image}: cut after {k} sectors: {e}"));
             let root = udf.root();
@@ -246,6 +256,11 @@ fn a_second_plan_appends_to_the_first() {
             a.create_file(root, "tiny", Arc::new(DataSource(d(1, 1))), 1, &times)
                 .is_err(),
             "a name that exists"
+        );
+        assert!(
+            a.create_file(root, "TINY", Arc::new(DataSource(d(1, 1))), 1, &times)
+                .is_err(),
+            "a name that differs in case only, as X4's writer and the reader's lookup have it"
         );
         let plan2 = a.plan().unwrap();
         assert_eq!(plan2.first_sector, plan.end_sector);

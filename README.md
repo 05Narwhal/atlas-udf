@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/atlas-udf.svg)](https://crates.io/crates/atlas-udf) [![docs](https://img.shields.io/badge/docs-disk--atlas.julianloy.com-blue)](https://disk-atlas.julianloy.com/docs) [![CI](https://github.com/05Narwhal/atlas-udf/actions/workflows/ci.yml/badge.svg)](https://github.com/05Narwhal/atlas-udf/actions/workflows/ci.yml) ![License](https://img.shields.io/crates/l/atlas-udf.svg)
 
-**A read-only UDF reader for DVDs, Blu-ray discs and disc images.**
+**A UDF reader and writer for DVDs, Blu-ray discs and disc images.**
 
 UDF (ECMA-167, OSTA UDF 1.02 to 2.60) is the filesystem of DVD-Video, Blu-ray and many data discs. `atlas-udf` mounts such a disc or image from any `BlockSource` and implements `atlas_fs_core::fs::FileSystem`.
 
@@ -43,7 +43,7 @@ Uses `atlas-iso9660` for its date arithmetic and `atlas-fs-core` for the shared 
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Read-only.** Nothing in this crate writes to a disk or image.
+- **Writing is explicit.** The reader never writes. The writer (`mount_writable`) changes rewritable and sparable (CD-RW) volumes in place; `mount_append` plans an append to a write-once (VAT, UDF 2.00+) volume as a stream of sectors, written only when the caller writes the plan. Not yet: the 1.50 VAT form, overwrite, rename and remove on write-once volumes, and new volumes.
 - **Fuzzed.** A `cargo-fuzz` target in `fuzz/` runs the parser on arbitrary bytes.
 
 ## Feature flags
@@ -73,7 +73,7 @@ Licensed under either of Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-A
 <!-- atlas-family -->
 ## The atlas family
 
-`atlas-udf` is one of the `atlas-*` crates: read-only, safe-Rust readers for disk formats, built for [Disk Atlas](https://github.com/05Narwhal/DiskAtlas), a fast cross-platform file explorer that reads disks the host OS cannot. They share the traits in [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core).
+`atlas-udf` is one of the `atlas-*` crates: safe-Rust readers (and, where built, writers) for disk formats, built for [Disk Atlas](https://github.com/05Narwhal/DiskAtlas), a fast cross-platform file explorer that reads disks the host OS cannot. They share the traits in [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core).
 
 | Crate | What it reads |
 |---|---|

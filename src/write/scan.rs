@@ -77,7 +77,7 @@ pub(super) struct Scan {
     pub files: u32,
     /// The entries that are not folders: the file count is of names, not of
     /// entries (a file with two names counts twice, as chkdsk counts).
-    file_entries: Vec<Loc>,
+    pub file_entries: Vec<Loc>,
     pub folders: u32,
     pub max_unique: u64,
     /// Every non-zero unique ID of a live entry.

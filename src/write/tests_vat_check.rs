@@ -91,7 +91,7 @@ use atlas_fs_core::fs::FileSystem;
 
 /// The VAT's table in the entry at `sector`, for hand-made damage: calls `f`
 /// with the table's bytes and reseals the entry.
-fn patch_vat(bytes: &mut [u8], sector: u64, part_start: u64, f: impl FnOnce(&mut [u8])) {
+fn patch_vat(bytes: &mut [u8], sector: u64, _part_start: u64, f: impl FnOnce(&mut [u8])) {
     let at = usize::try_from(sector * 2048).unwrap();
     let entry = &mut bytes[at..at + 2048];
     let ident = u16::from_le_bytes([entry[0], entry[1]]);
@@ -104,7 +104,7 @@ fn patch_vat(bytes: &mut [u8], sector: u64, part_start: u64, f: impl FnOnce(&mut
     let l_ad = u32::from_le_bytes(entry[l_ad_at..l_ad_at + 4].try_into().unwrap()) as usize;
     let start = head + ea;
     f(&mut entry[start..start + l_ad]);
-    let location = u32::try_from(sector - part_start).unwrap();
+    let location = u32::from_le_bytes(entry[12..16].try_into().unwrap());
     tag::seal(&mut entry[..start + l_ad], location);
 }
 
@@ -176,7 +176,7 @@ fn damaged_write_once_volumes_fail() {
 
 /// What a cut leaves: the old tree or the new one in full, our check clean
 /// either way, the disc opening at the old or the new VAT.
-fn judge(bytes: &[u8], first: u64, expected: &[Step]) -> Result<(), String> {
+fn judge(bytes: &[u8], first: u64, expected: &[Step], ignore: &[String]) -> Result<(), String> {
     // The last recorded sector: the last one with anything in it.
     let ss = 2048usize;
     let mut last = first - 1;
@@ -201,8 +201,8 @@ fn judge(bytes: &[u8], first: u64, expected: &[Step]) -> Result<(), String> {
         steps: expected.to_vec(),
         heavy: false,
     };
-    let is_old = ops::verify(&udf, &old.after(), false, &[]).is_empty();
-    let is_new = ops::verify(&udf, &new.after(), false, &[]).is_empty();
+    let is_old = ops::verify(&udf, &old.after(), true, ignore).is_empty();
+    let is_new = ops::verify(&udf, &new.after(), true, ignore).is_empty();
     if !is_old && !is_new {
         return Err("the tree is neither the old nor the new one".into());
     }
@@ -225,6 +225,10 @@ fn every_cut_of_a_change_list_leaves_a_whole_disc() {
         let (bytes, last) = disc(image);
         let end = bytes.len() as u64 / 2048;
         let want = steps();
+        let ignore = {
+            let udf = mount_recorded(Arc::new(MemSource::new(bytes.clone())), last).unwrap();
+            ops::top_names(&udf).unwrap()
+        };
         for mode in [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector] {
             let result = atlas_fs_core::testkit::run_crash_cuts(
                 mode,
@@ -254,7 +258,7 @@ fn every_cut_of_a_change_list_leaves_a_whole_disc() {
                     plan.write_to(&*target)
                 },
                 &mut |after, image_bytes: &[u8]| {
-                    judge(image_bytes, last + 1, &want)
+                    judge(image_bytes, last + 1, &want, &ignore)
                         .map_err(|e| format!("{e} (after {after} writes)"))
                 },
             )
@@ -267,4 +271,71 @@ fn every_cut_of_a_change_list_leaves_a_whole_disc() {
             assert!(result.writes > 3, "{image}: the cuts looked at nothing");
         }
     }
+}
+
+/// The judge is not vacuous: the whole plan against a list that lacks one
+/// of its files is neither the old tree nor the new one, and a disc that is
+/// not the old one is not "old" either.
+#[test]
+fn the_judge_tells_old_from_new_and_from_neither() {
+    let (bytes, last) = disc("cdr.img");
+    let end = bytes.len() as u64 / 2048;
+    let ignore = {
+        let udf = mount_recorded(Arc::new(MemSource::new(bytes.clone())), last).unwrap();
+        ops::top_names(&udf).unwrap()
+    };
+    let target = Arc::new(MemTarget::new(bytes.clone()));
+    let plan = change(&target, last, end);
+    let before = bytes.clone();
+    plan.write_to(&*target).unwrap();
+    let whole = target.snapshot();
+    let want = steps();
+    judge(&before, last + 1, &want, &ignore).unwrap();
+    judge(&whole, last + 1, &want, &ignore).unwrap();
+    let mut short = want.clone();
+    short.pop();
+    assert!(judge(&whole, last + 1, &short, &ignore).is_err());
+    let mut other = want;
+    other.push(Step::Create("extra".into(), d(10, 99)));
+    assert!(judge(&whole, last + 1, &other, &ignore).is_err());
+}
+
+/// Two files over the same data blocks (a cursor mistake in a plan) fail
+/// the check.
+#[test]
+fn two_files_on_one_data_block_fail() {
+    let (good, last, part_start) = written();
+    // Files 3 and 4 (virtual 6 and 7) hold 2100 and 2800 bytes: data blocks.
+    let table_at = |bytes: &[u8], v: usize| -> u64 {
+        let at = usize::try_from(last * 2048).unwrap();
+        let entry = &bytes[at..at + 2048];
+        let head = if u16::from_le_bytes([entry[0], entry[1]]) == 266 {
+            216
+        } else {
+            176
+        };
+        let i = head + 152 + 4 * v;
+        u64::from(u32::from_le_bytes(entry[i..i + 4].try_into().unwrap())) + part_start
+    };
+    let (s6, s7) = (table_at(&good, 6), table_at(&good, 7));
+    let area_of = |bytes: &[u8], sector: u64| -> [u8; 4] {
+        let at = usize::try_from(sector * 2048).unwrap();
+        let entry = &bytes[at..at + 2048];
+        let head = if u16::from_le_bytes([entry[0], entry[1]]) == 266 {
+            216
+        } else {
+            176
+        };
+        entry[head + 4..head + 8].try_into().unwrap()
+    };
+    let first_block = area_of(&good, s6);
+    let mut bad = good.clone();
+    patch_vat(&mut bad, s7, part_start, |area| {
+        area[4..8].copy_from_slice(&first_block);
+    });
+    let found = messages(&bad, last);
+    assert!(
+        found.iter().any(|m| m.contains("belongs to two files")),
+        "{found:?}"
+    );
 }
