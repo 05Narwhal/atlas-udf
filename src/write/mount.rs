@@ -17,14 +17,16 @@ use super::bitmap::{Host, SpaceBitmap};
 use super::scan::{Scan, extents};
 use super::tag;
 use crate::{
-    AdForm, Facts, Loc, PartMap, RawMap, TAG_FSD, TAG_LVID, Udf, le16, le32, le64, mount_with,
-    parse_maps, verify_tag,
+    AdForm, Facts, Loc, PartMap, RawMap, TAG_FSD, TAG_LVID, Udf, Walker, le16, le32, le64,
+    mount_with, parse_maps, verify_tag,
 };
 
 /// The identifier stamped into the integrity descriptor.
 const IMPL_ID: &[u8] = b"*Disk Atlas";
 /// The newest UDF revision written.
 const MAX_REVISION: u16 = 0x0260;
+/// Most streams a system stream directory may name.
+const MAX_STREAMS: u32 = 64;
 
 /// The integrity descriptor, as read.
 pub(super) struct Lvid {
@@ -324,13 +326,16 @@ fn mount_inner(target: Arc<dyn BlockTarget>, packets: bool) -> Result<UdfWrite> 
                     "UDF virtual partition (write-once disc, VAT): not written in place",
                 ));
             }
-            PartMap::Sparable { packet, .. } if !packets => {
+            PartMap::Sparable { packet, start, .. } if !packets => {
                 // Written in place a whole packet at a time (X7): the same
                 // writer on a target that cannot write less.
                 let bytes = packet.saturating_mul(facts.ss);
-                if bytes == 0 || !bytes.is_multiple_of(u64::from(target.sector_size().max(1))) {
+                if bytes == 0
+                    || !bytes.is_multiple_of(u64::from(target.sector_size().max(1)))
+                    || !start.is_multiple_of(bytes)
+                {
                     return Err(Error::unsupported(
-                        "UDF sparable partition whose packets are not whole sectors",
+                        "UDF sparable partition whose packets are not whole sectors or do not start at a packet boundary",
                     ));
                 }
                 return mount_inner(
@@ -509,6 +514,26 @@ fn mount_inner(target: Arc<dyn BlockTarget>, packets: bool) -> Result<UdfWrite> 
             let (list, aeds) = extents(inner, &entry)?;
             fixed.extend(list.iter().map(|&(p, b, l)| (p, b, l.div_ceil(bs))));
             fixed.extend(aeds.iter().map(|a| (a.part, a.block, 1)));
+            // The streams it names (`mkudffs` writes `*UDF Non-Allocatable
+            // Space` on sparable media, a file that lists the blocks the
+            // medium cannot use): each entry, its extents and its
+            // continuations belong to the volume. The directory's data may
+            // be embedded, so it is read, not just its extents counted.
+            let mut walker = Walker::new(inner.content(&entry)?);
+            let mut named = 0u32;
+            while let Some(fid) = walker.next_fid()? {
+                named = named.saturating_add(1);
+                if named > MAX_STREAMS {
+                    return Err(Error::unsupported(
+                        "a system stream directory with more than 64 streams",
+                    ));
+                }
+                let stream_entry = inner.entry(fid.loc)?;
+                fixed.push((fid.loc.part, fid.loc.block, 1));
+                let (list, aeds) = extents(inner, &stream_entry)?;
+                fixed.extend(list.iter().map(|&(p, b, l)| (p, b, l.div_ceil(bs))));
+                fixed.extend(aeds.iter().map(|a| (a.part, a.block, 1)));
+            }
         }
     }
     let lvid = Lvid::read(&*source, &lvd, ss)?;
@@ -586,7 +611,7 @@ impl UdfWrite {
             for block in 0..m.bits() {
                 let used = !m.is_free(block);
                 let referenced = scan.marks.is_marked(m.part, block);
-                if used && !referenced && !self.foreign_empty(m.part, block) {
+                if used && !referenced {
                     leaked = leaked.saturating_add(1);
                     if leaked == 1 {
                         first_leak = block;
@@ -669,7 +694,7 @@ impl UdfWrite {
             for block in 0..m.bits() {
                 let used = !m.is_free(block);
                 let referenced = scan.marks.is_marked(m.part, block);
-                if used != referenced && !(used && self.foreign_empty(m.part, block)) {
+                if used != referenced {
                     m.set(block, !referenced);
                 }
             }
@@ -936,24 +961,5 @@ pub(super) fn findings_of(bytes: Vec<u8>) -> String {
                 .join("; ")
         }
         Err(e) => format!("error: {e}"),
-    }
-}
-
-impl UdfWrite {
-    /// Whether `block` of `part` holds a file entry of an empty regular file
-    /// that no name refers to. `mkudffs` leaves one on a sparable volume
-    /// (a zero-length file with a link count of 1 and no name, measured on
-    /// its CD-RW and DVD-RW images). It owns no space beyond its own block,
-    /// so it is the volume's own structure, kept as it is: neither a leak to
-    /// refuse nor a block to free.
-    fn foreign_empty(&self, part: u16, block: u32) -> bool {
-        let inner = &self.fs.inner;
-        let Ok(buf) = inner.read_at_loc(Loc { part, block }, inner.bs) else {
-            return false;
-        };
-        let tag = verify_tag(&buf, Some(block));
-        matches!(tag, Some(crate::TAG_FE | crate::TAG_EFE))
-            && buf.get(27).copied() == Some(5)
-            && le64(&buf, 56) == Some(0)
     }
 }

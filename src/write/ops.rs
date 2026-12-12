@@ -30,7 +30,7 @@ const CHUNK: usize = 1 << 20;
 /// The longest name stored, in bytes of its CS0 form.
 const MAX_NAME: usize = 255;
 
-fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
+pub(super) fn put(buf: &mut [u8], at: usize, bytes: &[u8]) {
     if let Some(dest) = buf.get_mut(at..at.saturating_add(bytes.len())) {
         dest.copy_from_slice(bytes);
     }
@@ -527,7 +527,7 @@ impl UdfWrite {
 
     /// The name as stored: compression 8 (one byte a character) when every
     /// character fits, else 16 (UTF-16 big endian).
-    fn cs0(name: &str) -> Vec<u8> {
+    pub(super) fn cs0(name: &str) -> Vec<u8> {
         if name.chars().all(|c| u32::from(c) <= 0xFF) {
             let mut out = vec![8u8];
             out.extend(
@@ -544,7 +544,7 @@ impl UdfWrite {
         }
     }
 
-    fn valid_name(name: &str) -> Result<()> {
+    pub(super) fn valid_name(name: &str) -> Result<()> {
         let bad = |reason: &'static str| Error::InvalidName {
             reason: reason.into(),
         };

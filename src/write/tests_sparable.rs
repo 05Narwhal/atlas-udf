@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use atlas_fs_core::error::{Error, Result};
-use atlas_fs_core::fs::FileSystemWrite;
+use atlas_fs_core::fs::{FileSystem, FileSystemWrite};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget, MemTarget};
 use atlas_fs_core::testkit::ops;
 
@@ -81,7 +81,7 @@ fn every_standard_operation_writes_whole_packets_only() {
     let mut failures = Vec::new();
     for (image, block, packet) in VOLUMES {
         for op in ops::standard(block) {
-            if matches!(op.name, "create-large" | "many-files") {
+            if op.name == "create-large" {
                 continue;
             }
             let target = strict(image, packet);
@@ -172,4 +172,61 @@ fn kernel_rewritten_volume_is_clean_to_our_check() {
     let volume = mount_writable(target).unwrap();
     let report = volume.check().unwrap();
     assert!(report.is_clean(), "{:?}", report.problems);
+}
+
+/// The negative control of the stream directory walk: an entry marked used
+/// that no name and no stream refers to is a leak the check reports and the
+/// writer refuses, on a volume the walk does not touch.
+#[test]
+fn an_orphan_file_entry_is_still_a_leak() {
+    use super::tag;
+    use crate::{Loc, le16};
+    let target = Arc::new(MemTarget::new(fixture("hd201-2048.img")));
+    let (entry_disk, part, bs) = {
+        let v = mount_writable(target.clone()).unwrap();
+        ops::Op {
+            name: "orphan",
+            setup: vec![],
+            steps: vec![ops::Step::Create("z".into(), ops::Data { len: 0, seed: 1 })],
+            heavy: false,
+        }
+        .run(&v)
+        .unwrap();
+        v.close().unwrap();
+        let node = v.lookup(v.root(), "z").unwrap().unwrap();
+        let loc = Loc::from_node(node).unwrap();
+        let bs = v.fs.inner.bs;
+        let run = v.fs.inner.resolve(loc.part, loc.block, bs).unwrap();
+        (run[0].0, loc.part, bs)
+    };
+    let v = mount_writable(target.clone()).unwrap();
+    assert!(v.check().unwrap().is_clean());
+    let mut block = vec![0u8; usize::try_from(bs).unwrap()];
+    target.read_at(entry_disk, &mut block).unwrap();
+    let crc_len = usize::from(le16(&block, 10).unwrap());
+    let free = {
+        let state = v.state();
+        let m = state.maps.iter().find(|m| m.part == part).unwrap();
+        (0..m.bits()).rev().find(|&b| m.is_free(b)).unwrap()
+    };
+    let run = v.fs.inner.resolve(part, free, bs).unwrap();
+    tag::seal(&mut block[..16 + crc_len], free);
+    target.write_at(run[0].0, &block).unwrap();
+    {
+        let mut state = v.state();
+        let m = state.maps.iter_mut().find(|m| m.part == part).unwrap();
+        m.set(free, false);
+        m.flush(&*target).unwrap();
+    }
+    let again = mount_writable(Arc::new(MemTarget::new(target.snapshot()))).unwrap();
+    let report = again.check().unwrap();
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.message.contains("marked used that nothing refers to")),
+        "{:?}",
+        report.problems
+    );
+    assert!(again.write_check().is_err());
 }

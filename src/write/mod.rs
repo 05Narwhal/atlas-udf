@@ -30,10 +30,14 @@ mod bitmap;
 mod mount;
 mod ops;
 mod packet;
+mod plan;
 mod scan;
 mod tag;
+mod vat;
 
 pub use mount::{UdfWrite, mount_writable};
+pub use plan::{AppendPlan, Chunk, PlanItem};
+pub use vat::{UdfAppend, mount_append};
 
 #[cfg(test)]
 mod tests;
@@ -43,3 +47,5 @@ mod tests_ops;
 mod tests_outside;
 #[cfg(test)]
 mod tests_sparable;
+#[cfg(test)]
+mod tests_vat;
