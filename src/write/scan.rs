@@ -80,6 +80,8 @@ pub(super) struct Scan {
     file_entries: Vec<Loc>,
     pub folders: u32,
     pub max_unique: u64,
+    /// Every non-zero unique ID of a live entry.
+    pub uniques: Vec<u64>,
     pub marks: Marks,
     /// Per file entry: (link count stored, names found).
     pub links: HashMap<Loc, (u16, u32)>,
@@ -172,6 +174,7 @@ impl Scan {
             file_entries: Vec::new(),
             folders: 0,
             max_unique: 0,
+            uniques: Vec::new(),
             marks: Marks::new(parts),
             links: HashMap::new(),
             parents: HashMap::new(),
@@ -207,6 +210,9 @@ impl Scan {
                 }
             };
             scan.max_unique = scan.max_unique.max(entry.unique);
+            if entry.unique != 0 {
+                scan.uniques.push(entry.unique);
+            }
             if entry.side_icb {
                 scan.unsure = Some(format!(
                     "the entry at block {} has extended attributes or streams of its own",

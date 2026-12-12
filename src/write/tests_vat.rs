@@ -408,7 +408,7 @@ fn a_plan_may_not_start_on_the_old_vat() {
 /// A folder of `n` files, each from 0 to 2800 bytes: the table outgrows one
 /// block, the folder's records outgrow the entry, and every create looks
 /// the name up in the folder's name set. Returns the plan and the steps.
-fn many_plan(
+pub(super) fn many_plan(
     target: &Arc<MemTarget>,
     last: u64,
     end: u64,

@@ -1882,7 +1882,9 @@ impl FileSystem for Udf {
 }
 
 mod write;
-pub use write::{AppendPlan, Chunk, PlanItem, UdfAppend, UdfWrite, mount_append, mount_writable};
+pub use write::{
+    AppendPlan, Chunk, PlanItem, UdfAppend, UdfWrite, check_append, mount_append, mount_writable,
+};
 
 #[cfg(test)]
 mod tests;

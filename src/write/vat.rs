@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use atlas_fs_core::error::{Error, Result};
-use atlas_fs_core::fs::{NewTimes, NodeId};
+use atlas_fs_core::fs::{CheckReport, NewTimes, NodeId, ProblemKind};
 use atlas_fs_core::io::block::BlockSource;
 
 use super::mount::{timestamp_now, timestamp_of};
@@ -175,6 +175,131 @@ pub fn mount_append(
         dirs: BTreeMap::new(),
         fs,
     })
+}
+
+/// Checks a write-once (VAT) volume as the disc holds it: `last_recorded`
+/// is the last sector with data (the VAT's entry is at or below it).
+///
+/// What a write-once volume allows differs from a rewritable one: old copies
+/// of entries and folders stay on the disc, unreferenced and unmarked, and
+/// there is no bitmap. What is checked: the tree (`Scan`'s damage), the VAT
+/// (every entry unmapped or inside the partition, every live virtual block
+/// mapped, no physical block used twice by live entries or data, nothing
+/// live past the VAT's own entry), the counts in its header against the
+/// walk and the unique IDs.
+pub fn check_append(source: Arc<dyn BlockSource>, last_recorded: u64) -> Result<CheckReport> {
+    let (fs, _facts) = mount_with(source, Some(last_recorded))?;
+    let inner = &fs.inner;
+    let found = inner.maps.iter().enumerate().find_map(|(i, m)| match m {
+        PartMap::Virtual { under, vat } => Some((i, *under, vat.clone())),
+        _ => None,
+    });
+    let Some((index, under, vat)) = found else {
+        return Err(Error::unsupported("not a write-once (VAT) volume"));
+    };
+    let vpart = u16::try_from(index).map_err(|_| Error::unsupported("partition maps"))?;
+    let Some(&PartMap::Physical { len, .. }) = inner.maps.get(usize::from(under)) else {
+        return Err(Error::unsupported(
+            "a virtual partition over something but a physical one",
+        ));
+    };
+    let bs = inner.bs.max(1);
+    let part_blocks = len / bs;
+    let table_len = u32::try_from(vat.table.len()).unwrap_or(u32::MAX);
+    let parts = [
+        (vpart, table_len),
+        (under, u32::try_from(part_blocks).unwrap_or(u32::MAX)),
+    ];
+    let scan = Scan::run(inner, fs.root, &parts, &[]);
+    let mut report = CheckReport {
+        checked: scan.checked,
+        ..CheckReport::default()
+    };
+    for m in &scan.damage {
+        report.add(ProblemKind::Damage, m.clone());
+    }
+    let vat_block = u64::from(vat.icb);
+    // The table.
+    for (v, &p) in vat.table.iter().enumerate() {
+        if p != u32::MAX && u64::from(p) >= part_blocks {
+            report.add(
+                ProblemKind::Damage,
+                format!("virtual block {v} is mapped to block {p}, outside the partition"),
+            );
+        }
+    }
+    // Live virtual blocks: mapped, at or below the VAT's entry, used once.
+    let mut used: HashSet<u32> = HashSet::new();
+    for v in 0..table_len {
+        if !scan.marks.is_marked(vpart, v) {
+            continue;
+        }
+        let p = vat.table.get(v as usize).copied().unwrap_or(u32::MAX);
+        if p == u32::MAX {
+            report.add(
+                ProblemKind::Damage,
+                format!("virtual block {v} is in use but not mapped"),
+            );
+            continue;
+        }
+        if u64::from(p) > vat_block {
+            report.add(
+                ProblemKind::Damage,
+                format!("virtual block {v} is mapped past the VAT's entry (block {p})"),
+            );
+        }
+        if !used.insert(p) || scan.marks.is_marked(under, p) {
+            report.add(
+                ProblemKind::Damage,
+                format!("block {p} is used twice (virtual block {v} and another)"),
+            );
+        }
+    }
+    // Data in the physical partition: at or below the VAT's entry.
+    let mut at = u32::try_from(part_blocks.min(u64::from(u32::MAX))).unwrap_or(0);
+    while at > 0 {
+        at -= 1;
+        if scan.marks.is_marked(under, at) {
+            if u64::from(at) > vat_block {
+                report.add(
+                    ProblemKind::Damage,
+                    format!("data in block {at} lies past the VAT's entry"),
+                );
+            }
+            break;
+        }
+    }
+    // The header's counts, and the unique IDs.
+    if vat.header.len() >= VAT_HEADER {
+        let files = crate::le32(&vat.header, 136).unwrap_or(0);
+        let folders = crate::le32(&vat.header, 140).unwrap_or(0);
+        if (files, folders) != (scan.files, scan.folders) {
+            report.add(
+                ProblemKind::Leftover,
+                format!(
+                    "the VAT counts {files} files and {folders} folders, {} and {} found",
+                    scan.files, scan.folders
+                ),
+            );
+        }
+    }
+    let mut ids = scan.uniques.clone();
+    ids.sort_unstable();
+    if ids.windows(2).any(|w| w[0] == w[1]) {
+        report.add(ProblemKind::Damage, "two entries share a unique ID");
+    }
+    for (loc, (stored, found)) in &scan.links {
+        if u32::from(*stored) != *found {
+            report.add(
+                ProblemKind::Leftover,
+                format!(
+                    "the entry at block {} says {stored} names, {found} found",
+                    loc.block
+                ),
+            );
+        }
+    }
+    Ok(report)
 }
 
 impl UdfAppend {

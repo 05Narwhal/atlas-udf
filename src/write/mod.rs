@@ -37,7 +37,7 @@ mod vat;
 
 pub use mount::{UdfWrite, mount_writable};
 pub use plan::{AppendPlan, Chunk, PlanItem};
-pub use vat::{UdfAppend, mount_append};
+pub use vat::{UdfAppend, check_append, mount_append};
 
 #[cfg(test)]
 mod tests;
@@ -49,3 +49,5 @@ mod tests_outside;
 mod tests_sparable;
 #[cfg(test)]
 mod tests_vat;
+#[cfg(test)]
+mod tests_vat_check;
