@@ -174,13 +174,13 @@ fn findings(target: &Arc<MemTarget>) -> String {
 /// Volumes written once or in packets, and one that needs a newer writer.
 #[test]
 fn write_once_and_sparable_volumes_are_refused() {
-    for name in ["vat-cdr", "vat-bdr", "vat-dvdr", "cdrw", "dvdr", "cdr"] {
+    for name in ["vat-cdr", "vat-bdr", "vat-dvdr", "dvdr", "cdr"] {
         let bytes = fixture(&format!("{name}.img"));
         let error = mount_writable(Arc::new(MemTarget::new(bytes)))
             .err()
             .map(|e| e.to_string())
             .unwrap_or_else(|| panic!("{name}: mounted writable"));
-        let want = if name == "cdrw" {
+        let want = if false {
             "sparable"
         } else {
             "virtual partition"

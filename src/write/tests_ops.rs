@@ -51,7 +51,7 @@ fn scaled(op: Op, image: &str) -> Op {
     }
 }
 
-fn run_op(image: &str, op: &Op) -> Result<(), String> {
+pub(super) fn run_op(image: &str, op: &Op) -> Result<(), String> {
     let target = Arc::new(MemTarget::new(fixture(image)));
     let ignore = {
         let fresh = mount_writable(target.clone()).map_err(|e| e.to_string())?;
@@ -158,7 +158,11 @@ pub(super) fn extra_ops() -> Vec<Op> {
     }]
 }
 
-fn cuts_of(image: &str, block: u64, mode: atlas_fs_core::testkit::CutMode) -> Vec<String> {
+pub(super) fn cuts_of(
+    image: &str,
+    block: u64,
+    mode: atlas_fs_core::testkit::CutMode,
+) -> Vec<String> {
     cuts_of_named(image, block, mode, None)
 }
 

@@ -7,4 +7,4 @@ Packed with `zstd -19`; the tests unpack them in memory.
 
 `mkudffs` here cannot make 2.50 or 2.60 on any medium that is rewritable, so the metadata partition is covered by the Windows volume only.
 
-Write-once and sparable (X0 measurements, read since X7): `mkudffs --media-type=cdr|dvdr|bdr|cdrw|dvdrw`, 64 MiB. `vat-*` are cut to end at their VAT (`vat-cdr-1.50`: the 1.50 VAT form; `vat-cdr-2.00`, `vat-cdr` 2.01, `vat-dvdr`, `vat-bdr` 2.50, `vat-bdr-2.60`); `cdr` and `dvdr` are whole (the VAT lies below an unrecorded tail). `cdrw` and `dvdrw` hold what the kernel wrote through a read-write mount.
+Write-once and sparable (X0 measurements, read since X7): `mkudffs --media-type=cdr|dvdr|bdr|cdrw|dvdrw`, 64 MiB. `vat-*` are cut to end at their VAT (`vat-cdr-1.50`: the 1.50 VAT form; `vat-cdr-2.00`, `vat-cdr` 2.01, `vat-dvdr`, `vat-bdr` 2.50, `vat-bdr-2.60`); `cdr` and `dvdr` are whole (the VAT lies below an unrecorded tail). `cdrw` and `dvdrw` hold what the kernel wrote through a read-write mount; `cdrw-empty` and `dvdrw-empty` are fresh `mkudffs` volumes of 32 768 blocks, the sparable volumes the writer runs on (X7).

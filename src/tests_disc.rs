@@ -314,8 +314,6 @@ fn the_in_place_writer_refuses_them() {
         ("vat-cdr", "virtual partition"),
         ("vat-cdr-1.50", "virtual partition"),
         ("cdr", "virtual partition"),
-        ("cdrw", "sparable"),
-        ("dvdrw", "sparable"),
     ] {
         let image = fixture(name);
         assert!(

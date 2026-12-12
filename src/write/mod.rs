@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Julian A. Loy.
 
 //! Writing UDF 1.02 to 2.60 on rewritable and random-access media and images
-//! (write-once VAT and sparable partitions are refused here).
+//! (sparable partitions, CD-RW and DVD-RW, are written a whole packet at a
+//! time; write-once VAT partitions are refused here)
 //!
 //! The volume is changed in place, in an order a power cut leaves recoverable:
 //!
@@ -28,6 +29,7 @@
 mod bitmap;
 mod mount;
 mod ops;
+mod packet;
 mod scan;
 mod tag;
 
@@ -39,3 +41,5 @@ mod tests;
 mod tests_ops;
 #[cfg(test)]
 mod tests_outside;
+#[cfg(test)]
+mod tests_sparable;

@@ -308,6 +308,11 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
 /// (scans the whole tree, refuses what it cannot account for, replays a
 /// volume Disk Atlas left open) and only then opens and stamps it.
 fn mount_unreplayed(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
+    mount_inner(target, false)
+}
+
+/// `packets`: the target already writes whole packets (a sparable volume's).
+fn mount_inner(target: Arc<dyn BlockTarget>, packets: bool) -> Result<UdfWrite> {
     let source: Arc<dyn BlockSource> = target.clone();
     let (fs, facts) = mount_with(source.clone(), None)?;
     // The reader opens write-once and sparable volumes; the in-place writer
@@ -319,10 +324,19 @@ fn mount_unreplayed(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
                     "UDF virtual partition (write-once disc, VAT): not written in place",
                 ));
             }
-            PartMap::Sparable { .. } => {
-                return Err(Error::unsupported(
-                    "UDF sparable partition (CD-RW, DVD-RW): not written in place",
-                ));
+            PartMap::Sparable { packet, .. } if !packets => {
+                // Written in place a whole packet at a time (X7): the same
+                // writer on a target that cannot write less.
+                let bytes = packet.saturating_mul(facts.ss);
+                if bytes == 0 || !bytes.is_multiple_of(u64::from(target.sector_size().max(1))) {
+                    return Err(Error::unsupported(
+                        "UDF sparable partition whose packets are not whole sectors",
+                    ));
+                }
+                return mount_inner(
+                    Arc::new(super::packet::PacketTarget::new(target, bytes)),
+                    true,
+                );
             }
             _ => {}
         }
@@ -355,7 +369,7 @@ fn mount_unreplayed(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
     let raw_maps = parse_maps(&lvd)?;
     for (index, map) in raw_maps.iter().enumerate() {
         let part = u16::try_from(index).map_err(|_| Error::unsupported("partition maps"))?;
-        let RawMap::Physical(number) = map else {
+        let (RawMap::Physical(number) | RawMap::Sparable { part: number, .. }) = map else {
             continue;
         };
         let pd = pds
@@ -395,7 +409,7 @@ fn mount_unreplayed(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
         match raw_maps.get(index)? {
             RawMap::Metadata { part, .. } => raw_maps
                 .iter()
-                .position(|m| matches!(m, RawMap::Physical(n) if n == part))
+                .position(|m| matches!(m, RawMap::Physical(n) | RawMap::Sparable { part: n, .. } if n == part))
                 .and_then(|p| u16::try_from(p).ok()),
             _ => None,
         }
@@ -572,7 +586,7 @@ impl UdfWrite {
             for block in 0..m.bits() {
                 let used = !m.is_free(block);
                 let referenced = scan.marks.is_marked(m.part, block);
-                if used && !referenced {
+                if used && !referenced && !self.foreign_empty(m.part, block) {
                     leaked = leaked.saturating_add(1);
                     if leaked == 1 {
                         first_leak = block;
@@ -655,7 +669,7 @@ impl UdfWrite {
             for block in 0..m.bits() {
                 let used = !m.is_free(block);
                 let referenced = scan.marks.is_marked(m.part, block);
-                if used != referenced {
+                if used != referenced && !(used && self.foreign_empty(m.part, block)) {
                     m.set(block, !referenced);
                 }
             }
@@ -922,5 +936,24 @@ pub(super) fn findings_of(bytes: Vec<u8>) -> String {
                 .join("; ")
         }
         Err(e) => format!("error: {e}"),
+    }
+}
+
+impl UdfWrite {
+    /// Whether `block` of `part` holds a file entry of an empty regular file
+    /// that no name refers to. `mkudffs` leaves one on a sparable volume
+    /// (a zero-length file with a link count of 1 and no name, measured on
+    /// its CD-RW and DVD-RW images). It owns no space beyond its own block,
+    /// so it is the volume's own structure, kept as it is: neither a leak to
+    /// refuse nor a block to free.
+    fn foreign_empty(&self, part: u16, block: u32) -> bool {
+        let inner = &self.fs.inner;
+        let Ok(buf) = inner.read_at_loc(Loc { part, block }, inner.bs) else {
+            return false;
+        };
+        let tag = verify_tag(&buf, Some(block));
+        matches!(tag, Some(crate::TAG_FE | crate::TAG_EFE))
+            && buf.get(27).copied() == Some(5)
+            && le64(&buf, 56) == Some(0)
     }
 }

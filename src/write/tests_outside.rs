@@ -23,7 +23,15 @@ use super::tests_ops::fixture;
 #[ignore = "writes images for the outside checkers"]
 fn outside_images() {
     let dir = std::path::PathBuf::from(std::env::var("ATLAS_UDF_OUTSIDE_DIR").unwrap());
-    for image in super::tests::IMAGES {
+    let only = std::env::var("ATLAS_UDF_OUTSIDE_ONLY").ok();
+    for image in super::tests::IMAGES
+        .iter()
+        .copied()
+        .chain(["cdrw-empty.img", "dvdrw-empty.img"])
+    {
+        if only.as_deref().is_some_and(|o| !image.contains(o)) {
+            continue;
+        }
         let name = image.trim_end_matches(".img");
         let d = |len: u64, seed: u64| Data { len, seed };
         // The Windows volumes are packed without their tail (the last
