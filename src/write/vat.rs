@@ -204,7 +204,7 @@ pub fn check_append(source: Arc<dyn BlockSource>, last_recorded: u64) -> Result<
         ));
     };
     let bs = inner.bs.max(1);
-    let part_blocks = len / bs;
+    let part_blocks = len.checked_div(bs).unwrap_or(0);
     let table_len = u32::try_from(vat.table.len()).unwrap_or(u32::MAX);
     let parts = [
         (vpart, table_len),
@@ -258,7 +258,7 @@ pub fn check_append(source: Arc<dyn BlockSource>, last_recorded: u64) -> Result<
     // Data in the physical partition: at or below the VAT's entry.
     let mut at = u32::try_from(part_blocks.min(u64::from(u32::MAX))).unwrap_or(0);
     while at > 0 {
-        at -= 1;
+        at = at.saturating_sub(1);
         if scan.marks.is_marked(under, at) {
             if u64::from(at) > vat_block {
                 report.add(
@@ -285,7 +285,7 @@ pub fn check_append(source: Arc<dyn BlockSource>, last_recorded: u64) -> Result<
     }
     let mut ids = scan.uniques.clone();
     ids.sort_unstable();
-    if ids.windows(2).any(|w| w[0] == w[1]) {
+    if ids.windows(2).any(|w| w.first() == w.get(1)) {
         report.add(ProblemKind::Damage, "two entries share a unique ID");
     }
     for (loc, (stored, found)) in &scan.links {
