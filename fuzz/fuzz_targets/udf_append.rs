@@ -3,7 +3,7 @@
 
 //! Fuzzes the append writer on a damaged write-once (VAT) volume.
 //!
-//! The volume is one of the write-once test images (`mkudffs` cdr, dvdr, and the
+//! The volume is one of the write-once test images (`mkudffs` cdr, dvdr, the 1.50 VAT form, and the
 //! 2.00 and 2.60 VAT forms), padded to a disc's 64 MiB with the unrecorded tail
 //! a disc has. The input names damage to its descriptors (the tag put right again
 //! when asked) and then change-list operations: create, folder, remove,
@@ -50,11 +50,12 @@ struct Volume {
 fn volumes() -> &'static [Volume] {
     static V: OnceLock<Vec<Volume>> = OnceLock::new();
     V.get_or_init(|| {
-        let packed: [&[u8]; 4] = [
+        let packed: [&[u8]; 5] = [
             include_bytes!("../../fixtures/cdr.img.zst"),
             include_bytes!("../../fixtures/dvdr.img.zst"),
             include_bytes!("../../fixtures/vat-cdr-2.00.img.zst"),
             include_bytes!("../../fixtures/vat-bdr-2.60.img.zst"),
+            include_bytes!("../../fixtures/vat-cdr-1.50.img.zst"),
         ];
         packed
             .iter()

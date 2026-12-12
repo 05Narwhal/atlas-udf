@@ -43,7 +43,7 @@ Uses `atlas-iso9660` for its date arithmetic and `atlas-fs-core` for the shared 
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Writing is explicit.** The reader never writes. The writer (`mount_writable`) changes rewritable and sparable (CD-RW) volumes in place; `mount_append` plans an append to a write-once (VAT, UDF 2.00+) volume as a stream of sectors, written only when the caller writes the plan. On a write-once volume a change list may create, overwrite, rename, move and remove: each is an append (a file's entry is written again under the same virtual block; a removed name is dropped from its rewritten folder), and the new VAT is the commit. Not yet: the 1.50 VAT form and new volumes for blank discs.
+- **Writing is explicit.** The reader never writes. The writer (`mount_writable`) changes rewritable and sparable (CD-RW) volumes in place; `mount_append` plans an append to a write-once (VAT, UDF 1.50 and 2.00+ forms) volume as a stream of sectors, written only when the caller writes the plan. On a write-once volume a change list may create, overwrite, rename, move and remove: each is an append (a file's entry is written again under the same virtual block; a removed name is dropped from its rewritten folder), and the new VAT is the commit. Not yet: new volumes for blank discs.
 - **Fuzzed.** A `cargo-fuzz` target in `fuzz/` runs the parser on arbitrary bytes.
 
 ## Feature flags

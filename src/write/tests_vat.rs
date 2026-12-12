@@ -171,7 +171,12 @@ fn prefix(base: &[u8], plan: &super::AppendPlan, sectors: u64) -> Vec<u8> {
 /// plan makes the change. (Both: the reader opens the last whole VAT.)
 #[test]
 fn a_cut_plan_leaves_the_old_disc_and_a_whole_one_the_new() {
-    for image in ["cdr.img", "vat-dvdr.img", "vat-cdr-2.00.img"] {
+    for image in [
+        "cdr.img",
+        "vat-dvdr.img",
+        "vat-cdr-2.00.img",
+        "vat-cdr-1.50.img",
+    ] {
         let (bytes, last) = disc(image);
         let end = bytes.len() as u64 / 2048;
         let target = Arc::new(MemTarget::new(bytes.clone()));
@@ -231,7 +236,7 @@ fn a_cut_plan_leaves_the_old_disc_and_a_whole_one_the_new() {
 /// are all still there and the old VAT is linked as the previous one.
 #[test]
 fn a_second_plan_appends_to_the_first() {
-    for image in ["cdr.img", "vat-bdr-2.60.img"] {
+    for image in ["cdr.img", "vat-bdr-2.60.img", "vat-cdr-1.50.img"] {
         let (bytes, last) = disc(image);
         let end = bytes.len() as u64 / 2048;
         let target = Arc::new(MemTarget::new(bytes));
@@ -385,7 +390,7 @@ fn vat_outside_images() {
 #[ignore = "writes images for the outside checkers"]
 fn vat_outside_many() {
     let dir = std::path::PathBuf::from(std::env::var("ATLAS_UDF_OUTSIDE_DIR").unwrap());
-    for image in ["cdr.img", "vat-bdr-2.60.img"] {
+    for image in ["cdr.img", "vat-bdr-2.60.img", "vat-cdr-1.50.img"] {
         let name = image.trim_end_matches(".img");
         let (bytes, last) = disc(image);
         let end = bytes.len() as u64 / 2048;
@@ -464,7 +469,12 @@ pub(super) fn many_plan(
 /// adds to the folder, which keeps the first one's virtual blocks.
 #[test]
 fn a_table_of_many_blocks_and_a_big_folder() {
-    let (bytes, last) = disc("cdr.img");
+    for image in ["cdr.img", "vat-cdr-1.50.img"] {
+        many_blocks(image);
+    }
+}
+fn many_blocks(image: &str) {
+    let (bytes, last) = disc(image);
     let end = bytes.len() as u64 / 2048;
     let target = Arc::new(MemTarget::new(bytes));
     let (plan, mut steps) = many_plan(&target, last, end, 1000);
@@ -543,7 +553,7 @@ fn a_table_of_many_blocks_and_a_big_folder() {
 /// recorded sector), twice over.
 #[test]
 fn an_image_written_with_write_image_ends_at_its_vat() {
-    for image in ["cdr.img", "vat-bdr-2.60.img"] {
+    for image in ["cdr.img", "vat-bdr-2.60.img", "vat-cdr-1.50.img"] {
         let (bytes, last) = disc(image);
         let end = bytes.len() as u64 / 2048;
         let target = Arc::new(MemTarget::new(bytes));

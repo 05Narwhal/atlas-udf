@@ -30,7 +30,7 @@ for vol, tag in ((3, "cdrw"), (4, "dvdrw")):
 os.makedirs("fuzz/seeds/udf_append", exist_ok=True)
 mixed = b"".join([a_op(1, 0, 0, 2, 0, 0), a_op(0, 0, 0, 0, 0, 2, [100]), a_op(0, 1, 0, 3, 0, 3, [0x10, 0x04]),
                   a_op(4, 0, 0, 0, 0, 2, [50]), a_op(3, 0, 1, 5, 1, 0), a_op(2, 0, 0, 0, 0, 0), a_op(0, 0, 0, 1, 0, 1)])
-for v in range(4):
+for v in range(5):
     open(f"fuzz/seeds/udf_append/mixed-{v}", "wb").write(bytes([v, 0]) + mixed)
 open("fuzz/seeds/udf_append/empty", "wb").write(bytes([0, 0]))
 open("fuzz/seeds/udf_append/create-only", "wb").write(
