@@ -363,6 +363,36 @@ fn vat_outside_images() {
     }
 }
 
+/// The big-table image for the outside checkers (`x4-x7-many.img`).
+#[test]
+#[ignore = "writes images for the outside checkers"]
+fn vat_outside_many() {
+    let dir = std::path::PathBuf::from(std::env::var("ATLAS_UDF_OUTSIDE_DIR").unwrap());
+    for image in ["cdr.img", "vat-bdr-2.60.img"] {
+        let name = image.trim_end_matches(".img");
+        let (bytes, last) = disc(image);
+        let end = bytes.len() as u64 / 2048;
+        let target = Arc::new(MemTarget::new(bytes));
+        let (plan, steps) = many_plan(&target, last, end, 1000);
+        plan.write_to(&*target).unwrap();
+        let op = Op {
+            name: "x7many",
+            setup: vec![],
+            steps,
+            heavy: false,
+        };
+        ops::dump(
+            &dir,
+            &format!("x4-x7-many-{name}"),
+            "udf",
+            &target.snapshot()[..usize::try_from(plan.end_sector * 2048).unwrap()],
+            &op.after(),
+            &[],
+        )
+        .unwrap();
+    }
+}
+
 /// The plan never starts on the old VAT's entry: the commit point of the
 /// disc as it is.
 #[test]
@@ -373,4 +403,114 @@ fn a_plan_may_not_start_on_the_old_vat() {
     assert!(mount_append(target.clone(), last, last, end).is_err());
     assert!(mount_append(target.clone(), last, last - 1, end).is_err());
     assert!(mount_append(target, last, last + 1, end).is_ok());
+}
+
+/// A folder of `n` files, each from 0 to 2800 bytes: the table outgrows one
+/// block, the folder's records outgrow the entry, and every create looks
+/// the name up in the folder's name set. Returns the plan and the steps.
+fn many_plan(
+    target: &Arc<MemTarget>,
+    last: u64,
+    end: u64,
+    n: u64,
+) -> (super::AppendPlan, Vec<Step>) {
+    let mut a = mount_append(target.clone(), last, last + 1, end).unwrap();
+    let root = a.volume().root();
+    let times = NewTimes::default();
+    let dir = a.create_dir(root, "many", &times).unwrap();
+    let mut steps = vec![Step::Folder("many".into())];
+    let started = std::time::Instant::now();
+    for i in 0..n {
+        let data = d((i % 5) * 700, i + 100);
+        let name = format!("f{i:05}");
+        a.create_file(dir, &name, Arc::new(DataSource(data)), data.len, &times)
+            .unwrap();
+        steps.push(Step::Create(format!("many/{name}"), data));
+    }
+    eprintln!("{n} creates in {:?}", started.elapsed());
+    assert!(
+        a.create_file(dir, "f00007", Arc::new(DataSource(d(1, 1))), 1, &times)
+            .is_err(),
+        "a name that exists"
+    );
+    (a.plan().unwrap(), steps)
+}
+
+/// A table larger than one block (its own blocks, below the entry), and a
+/// folder whose records fill several blocks, read back; a second plan
+/// adds to the folder, which keeps the first one's virtual blocks.
+#[test]
+fn a_table_of_many_blocks_and_a_big_folder() {
+    let (bytes, last) = disc("cdr.img");
+    let end = bytes.len() as u64 / 2048;
+    let target = Arc::new(MemTarget::new(bytes));
+    let (plan, mut steps) = many_plan(&target, last, end, 1000);
+    plan.write_to(&*target).unwrap();
+    let check = |steps: &[Step], at: u64| {
+        let udf = mount_recorded(Arc::new(MemSource::new(target.snapshot())), at).unwrap();
+        let op = Op {
+            name: "many",
+            setup: vec![],
+            steps: steps.to_vec(),
+            heavy: false,
+        };
+        let diffs = ops::verify(&udf, &op.after(), false, &[]);
+        assert!(diffs.is_empty(), "{diffs:?}");
+    };
+    check(&steps, plan.end_sector - 1);
+    let vat_before = {
+        let (u, _) = mount_with(
+            Arc::new(MemSource::new(target.snapshot())),
+            Some(plan.end_sector - 1),
+        )
+        .unwrap();
+        u.inner
+            .maps
+            .iter()
+            .find_map(|m| match m {
+                PartMap::Virtual { vat, .. } => Some(vat.table.len()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    // Second plan: more names in the same folder.
+    let mut a = mount_append(target.clone(), plan.end_sector - 1, plan.end_sector, end).unwrap();
+    let root = a.volume().root();
+    let dir = a.volume().lookup(root, "many").unwrap().unwrap();
+    let times = NewTimes::default();
+    for i in 1000..1010u64 {
+        let data = d(10, i);
+        let name = format!("f{i:05}");
+        a.create_file(dir, &name, Arc::new(DataSource(data)), data.len, &times)
+            .unwrap();
+        steps.push(Step::Create(format!("many/{name}"), data));
+    }
+    assert!(
+        a.create_file(dir, "f00999", Arc::new(DataSource(d(1, 1))), 1, &times)
+            .is_err()
+    );
+    let plan2 = a.plan().unwrap();
+    plan2.write_to(&*target).unwrap();
+    check(&steps, plan2.end_sector - 1);
+    let (u, _) = mount_with(
+        Arc::new(MemSource::new(target.snapshot())),
+        Some(plan2.end_sector - 1),
+    )
+    .unwrap();
+    let vat_after = u
+        .inner
+        .maps
+        .iter()
+        .find_map(|m| match m {
+            PartMap::Virtual { vat, .. } => Some(vat.table.len()),
+            _ => None,
+        })
+        .unwrap();
+    // 10 new entries, one new virtual block for the longer folder at most.
+    assert!(
+        vat_after <= vat_before + 10 + 1,
+        "the table grew {} -> {}",
+        vat_before,
+        vat_after
+    );
 }

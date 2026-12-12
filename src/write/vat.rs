@@ -44,12 +44,12 @@ const MAX_FOLDER: u64 = 64 << 20;
 /// Most entries one plan adds.
 const MAX_STAGED: usize = 1 << 22;
 
-/// A file added to the plan.
+/// A file added to the plan. Its data goes in the physical partition (long
+/// allocation descriptors); only its entry is in the virtual one.
 struct NewFile {
     /// Virtual block of its entry.
     virt: u32,
-    /// Virtual blocks of its data (`count` of them from `first`).
-    first: u32,
+    /// Blocks of data (0 for an empty or embedded file).
     count: u32,
     source: Arc<dyn BlockSource>,
     len: u64,
@@ -64,6 +64,10 @@ struct Dir {
     old: Option<(Entry, Vec<u8>)>,
     /// The name records, unsealed: kept as they are, new ones at the end.
     data: Vec<u8>,
+    /// Names in the folder (read once, when the folder is loaded).
+    names: HashSet<String>,
+    /// Virtual blocks the old content held, reused by the new content.
+    old_blocks: Vec<u32>,
     links: u16,
     unique: u64,
     times: NewTimes,
@@ -73,6 +77,9 @@ struct Dir {
 pub struct UdfAppend {
     fs: Udf,
     vpart: u16,
+    /// The physical partition's reference number, and its blocks.
+    under: u16,
+    part_blocks: u64,
     bs: u64,
     /// Sector of the physical partition's first block.
     part_start: u64,
@@ -88,7 +95,6 @@ pub struct UdfAppend {
     template: Vec<u8>,
     new_files: Vec<NewFile>,
     dirs: BTreeMap<u32, Dir>,
-    names: HashSet<(u32, String)>,
 }
 
 /// Opens the volume on `source` for appending: `last_recorded` is the last
@@ -116,7 +122,11 @@ pub fn mount_append(
             "appending to a UDF 1.50 virtual allocation table",
         ));
     }
-    let Some(PartMap::Physical { start, .. }) = inner.maps.get(usize::from(under)) else {
+    let Some(&PartMap::Physical {
+        start,
+        len: part_len,
+    }) = inner.maps.get(usize::from(under))
+    else {
         return Err(Error::unsupported(
             "a virtual partition over something but a physical one",
         ));
@@ -126,9 +136,18 @@ pub fn mount_append(
         return Err(Error::unsupported("an append position before the VAT"));
     }
     let part_start = start.checked_div(bs).unwrap_or(0);
+    if next_writable < part_start {
+        return Err(Error::unsupported(
+            "an append position before the partition",
+        ));
+    }
+    let part_blocks = part_len.checked_div(bs).unwrap_or(0);
     let root = inner.entry(fs.root)?;
     let template = inner.read_at_loc(fs.root, bs)?;
-    let parts = [(vpart, u32::try_from(vat.table.len()).unwrap_or(u32::MAX))];
+    let parts = [
+        (vpart, u32::try_from(vat.table.len()).unwrap_or(u32::MAX)),
+        (under, u32::try_from(part_blocks).unwrap_or(u32::MAX)),
+    ];
     let scan = Scan::run(inner, fs.root, &parts, &[]);
     if let Some(first) = scan.damage.first() {
         return Err(Error::unsupported(format!(
@@ -138,6 +157,8 @@ pub fn mount_append(
     let previous_vat = vat.icb;
     Ok(UdfAppend {
         vpart,
+        under,
+        part_blocks,
         bs,
         part_start,
         table: vat.table,
@@ -152,7 +173,6 @@ pub fn mount_append(
         template,
         new_files: Vec::new(),
         dirs: BTreeMap::new(),
-        names: HashSet::new(),
         fs,
     })
 }
@@ -203,6 +223,18 @@ impl UdfAppend {
             let mut data = vec![0u8; usize::try_from(entry.size).map_err(|_| too_big())?];
             inner.content(&entry)?.read_at(0, &mut data)?;
             let raw = inner.read_at_loc(loc, self.bs)?;
+            let names = folder_names(&data);
+            let mut old_blocks = Vec::new();
+            if let Ok((list, _)) = super::scan::extents(inner, &entry) {
+                for (part, block, len) in list {
+                    if part == self.vpart {
+                        for i in 0..len.div_ceil(self.bs.max(1)) {
+                            let at = u64::from(block).saturating_add(i);
+                            old_blocks.push(u32::try_from(at).map_err(|_| too_big())?);
+                        }
+                    }
+                }
+            }
             self.dirs.insert(
                 loc.block,
                 Dir {
@@ -211,6 +243,8 @@ impl UdfAppend {
                     unique: entry.unique,
                     times: NewTimes::default(),
                     data,
+                    names,
+                    old_blocks,
                     old: Some((entry, raw)),
                 },
             );
@@ -220,20 +254,15 @@ impl UdfAppend {
             .ok_or_else(|| Error::NotFound { node: loc.node().0 })
     }
 
+    /// Loads `parent` and fails when it already holds `name`.
     fn check_new_name(&mut self, parent: Loc, name: &str) -> Result<()> {
         super::UdfWrite::valid_name(name)?;
-        let taken = self.names.contains(&(parent.block, name.to_owned()))
-            || (!self.new_dir_is(parent) && lookup(&self.fs, parent, name)?);
-        if taken {
+        if self.dir(parent)?.names.contains(name) {
             return Err(Error::AlreadyExists {
                 name: name.to_owned(),
             });
         }
         Ok(())
-    }
-
-    fn new_dir_is(&self, loc: Loc) -> bool {
-        self.dirs.get(&loc.block).is_some_and(|d| d.old.is_none())
     }
 
     fn fid(&self, name: &str, dir: bool, target: Loc, unique: u64) -> Vec<u8> {
@@ -252,7 +281,6 @@ impl UdfAppend {
     pub fn create_dir(&mut self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
         let parent = self.virtual_loc(parent)?;
         self.check_new_name(parent, name)?;
-        self.dir(parent)?;
         let virt = self.new_virtual(1)?;
         let unique = self.next_unique();
         let loc = Loc {
@@ -267,6 +295,8 @@ impl UdfAppend {
                 virt,
                 old: None,
                 data: up,
+                names: HashSet::new(),
+                old_blocks: Vec::new(),
                 links: 1,
                 unique,
                 times: *times,
@@ -275,7 +305,7 @@ impl UdfAppend {
         let p = self.dir(parent)?;
         p.data.extend_from_slice(&fid);
         p.links = p.links.saturating_add(1);
-        self.names.insert((parent.block, name.to_owned()));
+        p.names.insert(name.to_owned());
         self.folders = self.folders.saturating_add(1);
         Ok(loc.node())
     }
@@ -292,7 +322,6 @@ impl UdfAppend {
     ) -> Result<NodeId> {
         let parent = self.virtual_loc(parent)?;
         self.check_new_name(parent, name)?;
-        self.dir(parent)?;
         if self.new_files.len() >= MAX_STAGED {
             return Err(too_big());
         }
@@ -306,22 +335,17 @@ impl UdfAppend {
         } else {
             u32::try_from(len.div_ceil(self.bs)).map_err(|_| too_big())?
         };
-        let first = if count > 0 {
-            self.new_virtual(count)?
-        } else {
-            0
-        };
         let unique = self.next_unique();
         let loc = Loc {
             part: self.vpart,
             block: virt,
         };
         let fid = self.fid(name, false, loc, unique);
-        self.dir(parent)?.data.extend_from_slice(&fid);
-        self.names.insert((parent.block, name.to_owned()));
+        let p = self.dir(parent)?;
+        p.data.extend_from_slice(&fid);
+        p.names.insert(name.to_owned());
         self.new_files.push(NewFile {
             virt,
-            first,
             count,
             source,
             len,
@@ -339,19 +363,24 @@ impl UdfAppend {
         let bsu = usize::try_from(bs).map_err(|_| too_big())?;
         let mut cursor = self.first_sector;
         let mut items: Vec<PlanItem> = Vec::new();
-        let phys = |sector: u64, part_start: u64| -> Result<u32> {
-            u32::try_from(sector.saturating_sub(part_start)).map_err(|_| too_big())
+        let (part_start, part_blocks) = (self.part_start, self.part_blocks);
+        let phys = move |sector: u64| -> Result<u32> {
+            sector
+                .checked_sub(part_start)
+                .filter(|&b| b < part_blocks)
+                .and_then(|b| u32::try_from(b).ok())
+                .ok_or_else(|| Error::NoSpace {
+                    needed: 0,
+                    free: 0,
+                    what: "write-once disc is full",
+                })
         };
         let files = std::mem::take(&mut self.new_files);
         for f in &files {
+            let mut at = 0u32;
             if f.count > 0 {
-                for i in 0..f.count {
-                    let slot = self
-                        .table
-                        .get_mut(usize::try_from(f.first.saturating_add(i)).unwrap_or(usize::MAX))
-                        .ok_or_else(too_big)?;
-                    *slot = phys(cursor.saturating_add(u64::from(i)), self.part_start)?;
-                }
+                at = phys(cursor)?;
+                phys(cursor.saturating_add(u64::from(f.count).saturating_sub(1)))?;
                 items.push(PlanItem::Source {
                     sector: cursor,
                     source: Arc::clone(&f.source),
@@ -365,7 +394,10 @@ impl UdfAppend {
                 f.source.read_at(0, &mut data)?;
                 (AdForm::Embedded, data)
             } else {
-                (AdForm::Short, extents(f.first, f.count, f.len, bs)?)
+                (
+                    AdForm::Long,
+                    long_extents(self.under, at, f.count, f.len, bs)?,
+                )
             };
             let entry = entry_bytes(
                 &self.template,
@@ -402,35 +434,54 @@ impl UdfAppend {
                 .map_or(0, |(e, _)| usize::try_from(e.ea_len).unwrap_or(0));
             let embedded = header.saturating_add(ea).saturating_add(d.data.len()) <= bsu;
             let size = d.data.len() as u64;
+            let reused = if embedded {
+                0
+            } else {
+                usize::try_from(size.div_ceil(bs)).map_err(|_| too_big())?
+            };
+            // The virtual blocks the old content held are the new content's,
+            // the rest are unmapped; more are added at the end of the table.
+            let mut vblocks: Vec<u32> = d.old_blocks.iter().copied().take(reused).collect();
+            for &b in d.old_blocks.iter().skip(reused) {
+                if let Some(slot) = self.table.get_mut(usize::try_from(b).unwrap_or(usize::MAX)) {
+                    *slot = u32::MAX;
+                }
+            }
+            if vblocks.len() < reused {
+                let more =
+                    u32::try_from(reused.saturating_sub(vblocks.len())).map_err(|_| too_big())?;
+                let first = self.new_virtual(more)?;
+                vblocks.extend((0..more).map(|i| first.saturating_add(i)));
+            }
             let (form, area, count) = if embedded {
                 seal_records(&mut d.data, |_| d.virt);
                 (AdForm::Embedded, d.data.clone(), 0u32)
             } else {
-                let count = u32::try_from(size.div_ceil(bs)).map_err(|_| too_big())?;
-                let first = self.new_virtual(count)?;
+                let count = u32::try_from(reused).map_err(|_| too_big())?;
                 seal_records(&mut d.data, |pos| {
-                    first.saturating_add(
-                        u32::try_from(pos.checked_div(bsu).unwrap_or(0)).unwrap_or(0),
-                    )
+                    vblocks
+                        .get(pos.checked_div(bsu).unwrap_or(0))
+                        .copied()
+                        .unwrap_or(0)
                 });
                 let mut padded = d.data.clone();
                 padded.resize(
                     usize::try_from(u64::from(count).saturating_mul(bs)).map_err(|_| too_big())?,
                     0,
                 );
-                for i in 0..count {
+                for (i, &v) in vblocks.iter().enumerate() {
                     let slot = self
                         .table
-                        .get_mut(usize::try_from(first.saturating_add(i)).unwrap_or(usize::MAX))
+                        .get_mut(usize::try_from(v).unwrap_or(usize::MAX))
                         .ok_or_else(too_big)?;
-                    *slot = phys(cursor.saturating_add(u64::from(i)), self.part_start)?;
+                    *slot = phys(cursor.saturating_add(i as u64))?;
                 }
                 items.push(PlanItem::Bytes {
                     sector: cursor,
                     data: padded,
                 });
                 cursor = cursor.saturating_add(u64::from(count));
-                (AdForm::Short, extents(first, count, size, bs)?, count)
+                (AdForm::Short, extents(&vblocks, size, bs)?, count)
             };
             let entry = match &d.old {
                 None => entry_bytes(
@@ -480,7 +531,7 @@ impl UdfAppend {
         } else {
             // The table in blocks of its own, below the entry.
             let count = u32::try_from(size.div_ceil(bs)).map_err(|_| too_big())?;
-            let at = phys(cursor, self.part_start)?;
+            let at = phys(cursor)?;
             let mut padded = body;
             padded.resize(
                 usize::try_from(u64::from(count).saturating_mul(bs)).map_err(|_| too_big())?,
@@ -492,9 +543,10 @@ impl UdfAppend {
                 data: padded,
             });
             cursor = cursor.saturating_add(u64::from(count));
-            (AdForm::Short, extents(at, count, size, bs)?, count)
+            let blocks: Vec<u32> = (0..count).map(|i| at.saturating_add(i)).collect();
+            (AdForm::Short, extents(&blocks, size, bs)?, count)
         };
-        let icb_block = phys(cursor, self.part_start)?;
+        let icb_block = phys(cursor)?;
         let times = NewTimes::default();
         let vat = entry_bytes(
             &self.template,
@@ -539,7 +591,11 @@ impl UdfAppend {
     }
 
     fn set_entry_slot(&mut self, virt: u32, sector: u64) -> Result<()> {
-        let at = u32::try_from(sector.saturating_sub(self.part_start)).map_err(|_| too_big())?;
+        let at = sector
+            .checked_sub(self.part_start)
+            .filter(|&b| b < self.part_blocks)
+            .and_then(|b| u32::try_from(b).ok())
+            .ok_or_else(too_big)?;
         let slot = self
             .table
             .get_mut(usize::try_from(virt).unwrap_or(usize::MAX))
@@ -553,10 +609,29 @@ fn too_big() -> Error {
     Error::unsupported("a change list too large for one append plan")
 }
 
-/// Whether `parent` holds `name` on the disc.
-fn lookup(fs: &Udf, parent: Loc, name: &str) -> Result<bool> {
-    use atlas_fs_core::fs::FileSystem;
-    Ok(fs.lookup(parent.node(), name)?.is_some())
+/// The names a folder's records hold (deleted records and the parent
+/// record left out).
+fn folder_names(data: &[u8]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut pos = 0usize;
+    while let Some(head) = data.get(pos..pos.saturating_add(38)) {
+        let l_fi = usize::from(head.get(19).copied().unwrap_or(0));
+        let l_iu = usize::from(le16(head, 36).unwrap_or(0));
+        let total = 38usize
+            .saturating_add(l_iu)
+            .saturating_add(l_fi)
+            .saturating_add(3)
+            & !3;
+        let flags = head.get(18).copied().unwrap_or(0);
+        if flags & 0x0C == 0 {
+            let from = pos.saturating_add(38).saturating_add(l_iu);
+            if let Some(raw) = data.get(from..from.saturating_add(l_fi)) {
+                names.insert(crate::osta(raw).replace(['/', '\0'], "_"));
+            }
+        }
+        pos = pos.saturating_add(total);
+    }
+    names
 }
 
 /// A name record, not yet sealed.
@@ -608,23 +683,49 @@ fn seal_records(data: &mut [u8], location: impl Fn(usize) -> u32) {
     }
 }
 
-/// Short allocation descriptors for `count` blocks from virtual block
-/// `first` holding `len` bytes.
-fn extents(first: u32, count: u32, len: u64, bs: u64) -> Result<Vec<u8>> {
+/// Short allocation descriptors for the blocks `blocks` (consecutive ones
+/// merged) holding `len` bytes.
+fn extents(blocks: &[u32], len: u64, bs: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let max = (MAX_EXTENT.checked_div(bs).unwrap_or(1))
-        .saturating_mul(bs)
-        .max(bs);
-    let (mut left, mut block) = (len, first);
-    let mut blocks_left = u64::from(count);
+    let per = MAX_EXTENT.checked_div(bs).unwrap_or(1).max(1);
+    let mut left = len;
+    let mut i = 0usize;
+    while i < blocks.len() {
+        let first = blocks.get(i).copied().unwrap_or(0);
+        let mut n = 1u64;
+        while n < per
+            && blocks.get(i.saturating_add(usize::try_from(n).unwrap_or(usize::MAX)))
+                == first
+                    .checked_add(u32::try_from(n).unwrap_or(u32::MAX))
+                    .as_ref()
+        {
+            n = n.saturating_add(1);
+        }
+        let bytes = left.min(n.saturating_mul(bs));
+        out.extend_from_slice(&u32::try_from(bytes).map_err(|_| too_big())?.to_le_bytes());
+        out.extend_from_slice(&first.to_le_bytes());
+        left = left.saturating_sub(bytes);
+        i = i.saturating_add(usize::try_from(n).unwrap_or(usize::MAX));
+    }
+    Ok(out)
+}
+
+/// Long allocation descriptors for `count` consecutive blocks from `first`
+/// in partition `part`, holding `len` bytes.
+fn long_extents(part: u16, first: u32, count: u32, len: u64, bs: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let per = MAX_EXTENT.checked_div(bs).unwrap_or(1).max(1);
+    let (mut left, mut block, mut blocks_left) = (len, first, u64::from(count));
     while blocks_left > 0 {
-        let blocks = (max.checked_div(bs).unwrap_or(1)).min(blocks_left);
-        let bytes = left.min(blocks.saturating_mul(bs));
+        let n = per.min(blocks_left);
+        let bytes = left.min(n.saturating_mul(bs));
         out.extend_from_slice(&u32::try_from(bytes).map_err(|_| too_big())?.to_le_bytes());
         out.extend_from_slice(&block.to_le_bytes());
+        out.extend_from_slice(&part.to_le_bytes());
+        out.extend_from_slice(&[0u8; 6]);
         left = left.saturating_sub(bytes);
-        blocks_left = blocks_left.saturating_sub(blocks);
-        block = block.saturating_add(u32::try_from(blocks).map_err(|_| too_big())?);
+        blocks_left = blocks_left.saturating_sub(n);
+        block = block.saturating_add(u32::try_from(n).map_err(|_| too_big())?);
     }
     Ok(out)
 }
