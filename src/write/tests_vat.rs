@@ -34,10 +34,11 @@ impl BlockSource for DataSource {
 
 /// The write-once images: a whole one per medium and the cut ones, padded to
 /// 64 MiB with the unrecorded tail a disc has.
-pub(super) const IMAGES: [&str; 7] = [
+pub(super) const IMAGES: [&str; 8] = [
     "cdr.img",
     "dvdr.img",
     "vat-cdr.img",
+    "vat-cdr-1.50.img",
     "vat-cdr-2.00.img",
     "vat-dvdr.img",
     "vat-bdr.img",
@@ -302,6 +303,7 @@ fn vat_outside_images() {
     for image in [
         "cdr.img",
         "dvdr.img",
+        "vat-cdr-1.50.img",
         "vat-cdr-2.00.img",
         "vat-bdr-2.60.img",
     ] {

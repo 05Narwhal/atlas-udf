@@ -385,8 +385,8 @@ struct Vat {
     /// UDF 1.50 form (entries, then an identifier and the previous VAT).
     #[allow(dead_code)]
     old: bool,
-    /// The 2.00+ header as recorded (counts, revisions, previous VAT);
-    /// empty in the 1.50 form.
+    /// The 2.00+ header as recorded (counts, revisions, previous VAT); in
+    /// the 1.50 form the 32-byte identifier that follows the entries.
     #[allow(dead_code)]
     header: Vec<u8>,
 }
@@ -1353,7 +1353,8 @@ fn try_vat(inner: &Inner, under: u16, block: u32) -> Option<Vat> {
             table: words(bytes.get(..tail)?)?,
             icb: block,
             old: true,
-            header: Vec::new(),
+            // The 32-byte identifier as recorded (the writer copies it).
+            header: bytes.get(tail..tail.checked_add(32)?)?.to_vec(),
         });
     }
     None

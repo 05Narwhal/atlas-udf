@@ -19,7 +19,12 @@ use super::tests_vat::{DataSource, disc};
 use super::{AppendPlan, UdfAppend, check_append, mount_append};
 use crate::mount_recorded;
 
-const IMAGES: [&str; 3] = ["cdr.img", "vat-dvdr.img", "vat-bdr-2.60.img"];
+const IMAGES: [&str; 4] = [
+    "cdr.img",
+    "vat-dvdr.img",
+    "vat-bdr-2.60.img",
+    "vat-cdr-1.50.img",
+];
 
 fn d(len: u64, seed: u64) -> Data {
     Data { len, seed }

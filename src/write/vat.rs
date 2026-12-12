@@ -25,8 +25,9 @@
 //! with no name left has its virtual block unmapped); a rename moves the
 //! record (a moved folder's `..` record and both parents' link counts too).
 //!
-//! Not yet: the 1.50 VAT form and a new volume for a blank disc (X7, later
-//! sessions).
+//! Both VAT forms are written: 2.00+ (an extended entry of file type 248 with
+//! a header) and 1.50 (a plain entry of file type 0, the table then an
+//! identifier and the previous VAT).
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -124,6 +125,9 @@ pub struct UdfAppend {
     part_start: u64,
     table: Vec<u32>,
     header: Vec<u8>,
+    /// The UDF 1.50 form: entries, then the identifier (`header`) and the
+    /// previous VAT; file entries are FEs and the VAT's file type is 0.
+    old_form: bool,
     previous_vat: u32,
     first_sector: u64,
     end_sector: u64,
@@ -158,11 +162,6 @@ pub fn mount_append(
         return Err(Error::unsupported("not a write-once (VAT) volume"));
     };
     let vpart = u16::try_from(index).map_err(|_| Error::unsupported("partition maps"))?;
-    if vat.old {
-        return Err(Error::unsupported(
-            "appending to a UDF 1.50 virtual allocation table",
-        ));
-    }
     let Some(&PartMap::Physical {
         start,
         len: part_len,
@@ -184,6 +183,13 @@ pub fn mount_append(
     }
     let part_blocks = part_len.checked_div(bs).unwrap_or(0);
     let root = inner.entry(fs.root)?;
+    if vat.old && root.extended {
+        // 1.50 has no extended entries: a volume that mixes them is not one
+        // this writes (its new entries could not follow one kind).
+        return Err(Error::unsupported(
+            "a UDF 1.50 virtual allocation table on a volume of extended entries",
+        ));
+    }
     let template = inner.read_at_loc(fs.root, bs)?;
     let parts = [
         (vpart, u32::try_from(vat.table.len()).unwrap_or(u32::MAX)),
@@ -204,6 +210,7 @@ pub fn mount_append(
         part_start,
         table: vat.table,
         header: vat.header,
+        old_form: vat.old,
         previous_vat,
         first_sector: next_writable,
         end_sector: end,
@@ -1042,15 +1049,25 @@ impl UdfAppend {
             cursor = cursor.saturating_add(1);
         }
         // The new VAT: counts, previous VAT, the table.
-        let mut header = self.header.clone();
-        if header.len() >= VAT_HEADER {
-            put(&mut header, 132, &self.previous_vat.to_le_bytes());
-            put(&mut header, 136, &self.files.to_le_bytes());
-            put(&mut header, 140, &self.folders.to_le_bytes());
-        }
-        let mut body = header;
-        for entry in &self.table {
-            body.extend_from_slice(&entry.to_le_bytes());
+        let mut body = Vec::new();
+        if self.old_form {
+            // 1.50: the entries, then the identifier and the previous VAT.
+            for entry in &self.table {
+                body.extend_from_slice(&entry.to_le_bytes());
+            }
+            body.extend_from_slice(&self.header);
+            body.extend_from_slice(&self.previous_vat.to_le_bytes());
+        } else {
+            let mut header = self.header.clone();
+            if header.len() >= VAT_HEADER {
+                put(&mut header, 132, &self.previous_vat.to_le_bytes());
+                put(&mut header, 136, &self.files.to_le_bytes());
+                put(&mut header, 140, &self.folders.to_le_bytes());
+            }
+            body = header;
+            for entry in &self.table {
+                body.extend_from_slice(&entry.to_le_bytes());
+            }
         }
         let size = body.len() as u64;
         let head = if self.extended { 216usize } else { 176 };
@@ -1084,7 +1101,7 @@ impl UdfAppend {
             self.extended,
             &Fields {
                 block: icb_block,
-                file_type: 248,
+                file_type: if self.old_form { 0 } else { 248 },
                 links: 0,
                 size,
                 lbr: u64::from(count),

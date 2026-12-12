@@ -221,7 +221,12 @@ fn judge(bytes: &[u8], first: u64, expected: &[Step], ignore: &[String]) -> Resu
 /// our check is clean on either.
 #[test]
 fn every_cut_of_a_change_list_leaves_a_whole_disc() {
-    for image in ["cdr.img", "vat-dvdr.img", "vat-bdr-2.60.img"] {
+    for image in [
+        "cdr.img",
+        "vat-dvdr.img",
+        "vat-bdr-2.60.img",
+        "vat-cdr-1.50.img",
+    ] {
         let (bytes, last) = disc(image);
         let end = bytes.len() as u64 / 2048;
         let want = steps();

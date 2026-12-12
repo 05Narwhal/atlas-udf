@@ -362,3 +362,21 @@ fn unreadable_sectors_after_the_vat_are_passed_over() {
     let fs = mount(Arc::new(source)).unwrap();
     assert_eq!(vat_of(&fs).icb, 42);
 }
+
+#[test]
+fn a_1_50_vat_without_its_identifier_is_not_a_vat() {
+    // The identifier is what marks a file entry of type 0 as a VAT: with it
+    // damaged (and the tag put right so only the identifier is wrong) the
+    // disc has no whole VAT. Control: the same image undamaged opens.
+    let image = fixture("vat-cdr-1.50");
+    assert!(mount(Arc::new(MemSource::new(image.clone()))).is_ok());
+    let vat = (PART + 42) * BS;
+    let at = image[vat..vat + BS]
+        .windows(22)
+        .position(|w| w == b"*UDF Virtual Alloc Tbl")
+        .expect("the identifier");
+    let mut damaged = image;
+    damaged[vat + at + 3] ^= 0x20;
+    reseal(&mut damaged, vat, 42);
+    assert!(mount(Arc::new(MemSource::new(damaged))).is_err());
+}
