@@ -1702,8 +1702,10 @@ impl UdfWrite {
             (Vec::new(), AdForm::Embedded, inline)
         } else {
             let long = data_part != loc.part;
-            let runs =
-                self.alloc_runs(state, data_part, len.div_ceil(bs), self.max_ads(long), 0)?;
+            // The entry stays where it is: its own header and extended
+            // attributes decide how many descriptors it holds.
+            let room = self.max_ads_at(loc, long)?;
+            let runs = self.alloc_runs(state, data_part, len.div_ceil(bs), room, 0)?;
             let (form, area) = self.encode_ads(loc.part, &runs, len);
             (runs, form, area)
         };
