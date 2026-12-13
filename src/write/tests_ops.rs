@@ -1316,13 +1316,20 @@ fn a_full_metadata_partition_is_refused_and_leaves_the_volume_clean() {
 /// but `keep` of the earlier ones, now and then renames one): the folder must
 /// not grow with the number of rounds, as the deleted records are given back
 /// when they would make it grow. Returns the folder's final length.
-fn churn(image: &str, rounds: usize, batch: usize, keep: usize) -> (u64, u64) {
+fn churn(image: &str, rounds: usize, batch: usize, keep: usize, in_root: bool) -> (u64, u64) {
     use atlas_fs_core::fs::FileSystem;
     let target = Arc::new(MemTarget::new(fixture(image)));
     let volume = mount_writable(target.clone()).unwrap();
     let w = volume.writer().unwrap();
     let t = Default::default();
-    let dir = w.create_dir(volume.root(), "churn", &t).unwrap();
+    // In the root, the folder is one the fixture's tools made (its records
+    // are theirs, with their own lengths and padding).
+    let dir = if in_root {
+        volume.root()
+    } else {
+        w.create_dir(volume.root(), "churn", &t).unwrap()
+    };
+    let before = count_of(&volume, dir);
     let mut live: Vec<String> = Vec::new();
     let mut next = 0usize;
     let mut peak = 0u64;
@@ -1355,26 +1362,38 @@ fn churn(image: &str, rounds: usize, batch: usize, keep: usize) -> (u64, u64) {
     volume.close().unwrap();
     let again = mount_writable(Arc::new(MemTarget::new(target.snapshot()))).unwrap();
     assert!(again.check().unwrap().is_clean(), "{image} after remount");
-    let dir = again.lookup(again.root(), "churn").unwrap().unwrap();
+    let dir = if in_root {
+        again.root()
+    } else {
+        again.lookup(again.root(), "churn").unwrap().unwrap()
+    };
     for name in &live {
         assert!(
             again.lookup(dir, name).unwrap().is_some(),
             "{image}: {name} is gone"
         );
     }
+    assert_eq!(
+        count_of(&again, dir),
+        before + live.len(),
+        "{image}: the folder holds what is live"
+    );
+    (peak, volume_free(&again))
+}
+
+fn count_of(volume: &super::UdfWrite, dir: atlas_fs_core::fs::NodeId) -> usize {
+    use atlas_fs_core::fs::FileSystem;
     let mut count = 0;
-    let mut stream = again.read_dir(dir).unwrap();
-    let mut batch_buf = atlas_fs_core::fs::DirBatch::default();
+    let mut stream = volume.read_dir(dir).unwrap();
+    let mut buf = atlas_fs_core::fs::DirBatch::default();
     loop {
-        batch_buf.clear();
-        let progress = stream.next_batch(&mut batch_buf, 64).unwrap();
-        count += batch_buf.iter().count();
+        buf.clear();
+        let progress = stream.next_batch(&mut buf, 64).unwrap();
+        count += buf.iter().count();
         if progress == atlas_fs_core::fs::DirProgress::Done {
-            break;
+            return count;
         }
     }
-    assert_eq!(count, live.len(), "{image}: the folder holds what is live");
-    (peak, volume_free(&again))
 }
 
 fn volume_free(volume: &super::UdfWrite) -> u64 {
@@ -1393,7 +1412,7 @@ fn a_folder_with_churn_does_not_grow_with_the_rounds() {
         "win201.img",
         "win250.img",
     ] {
-        let (peak, _) = churn(image, 300, 20, 20);
+        let (peak, _) = churn(image, 300, 20, 20, false);
         // 40 live-or-just-deleted names of at most 56 bytes, a few compactions'
         // slack: nowhere near the 300 x 20 x 56 = 336 000 bytes it grew to.
         assert!(peak < 20_000, "{image}: the folder reached {peak} bytes");
@@ -1404,8 +1423,8 @@ fn a_folder_with_churn_does_not_grow_with_the_rounds() {
 /// free space does not shrink with the rounds (the old blocks went back).
 #[test]
 fn compaction_gives_the_old_blocks_back() {
-    let (_, free_short) = churn("hd201-512.img", 40, 20, 20);
-    let (_, free_long) = churn("hd201-512.img", 400, 20, 20);
+    let (_, free_short) = churn("hd201-512.img", 40, 20, 20, false);
+    let (_, free_long) = churn("hd201-512.img", 400, 20, 20, false);
     assert!(
         free_long + 8 >= free_short,
         "free {free_short} after 40 rounds, {free_long} after 400"
@@ -1492,4 +1511,15 @@ fn cuts_of_a_create_that_compacts_its_folder() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The same in the root of volumes other tools made (Windows', `mkudffs`'
+/// own): their records are rewritten into the new run, and the images of the
+/// outside checks say the kernel and chkdsk read the result.
+#[test]
+fn a_folder_another_system_made_is_compacted_too() {
+    for image in ["win201.img", "hd102-512.img", "hd201-512.img", "win250.img"] {
+        let (peak, _) = churn(image, 100, 20, 20, true);
+        assert!(peak < 20_000, "{image}: the root reached {peak} bytes");
+    }
 }

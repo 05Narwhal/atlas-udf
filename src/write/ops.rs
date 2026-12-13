@@ -978,16 +978,22 @@ impl UdfWrite {
                 }
             };
             if known >= self.bs().max(entry.size / 4) {
-                let mut bytes = self.strip_deleted(&self.folder_bytes(&entry)?, Some(sec))?;
-                let pad = bytes.len().checked_rem(sec).unwrap_or(0).saturating_add(38) > sec;
-                if pad {
-                    bytes.extend_from_slice(&self.pad_record()?);
+                // A folder whose records do not fill it (another system's)
+                // grows as it always did; so does one with no room for the
+                // new run, and neither is tried again before a quarter of the
+                // folder has been deleted anew.
+                if let Ok(mut bytes) = self.strip_deleted(&self.folder_bytes(&entry)?, Some(sec)) {
+                    let pad = bytes.len().checked_rem(sec).unwrap_or(0).saturating_add(38) > sec;
+                    if pad {
+                        bytes.extend_from_slice(&self.pad_record()?);
+                    }
+                    bytes.extend_from_slice(&fid);
+                    match self.relocate_folder(state, folder, &runs, bytes, last_part, links) {
+                        Err(Error::NoSpace { .. }) => {}
+                        other => return other,
+                    }
                 }
-                bytes.extend_from_slice(&fid);
-                match self.relocate_folder(state, folder, &runs, bytes, last_part, links) {
-                    Err(Error::NoSpace { .. }) => {}
-                    other => return other,
-                }
+                state.deleted.insert(folder, 0);
             }
             let need = (end as u64).saturating_sub(allocated).div_ceil(self.bs());
             let goal = runs.last().map_or(0, |r| r.block.saturating_add(r.blocks));

@@ -324,36 +324,42 @@ fn outside_images_after_a_folder_move() {
 #[ignore = "writes images for the outside checkers"]
 fn outside_images_after_churn() {
     let dir = std::path::PathBuf::from(std::env::var("ATLAS_UDF_OUTSIDE_DIR").unwrap());
-    for image in [
-        "hd201-512.img",
-        "hd201-2048.img",
-        "hd102-512.img",
-        "win201.img",
+    // In a folder of its own, and in the root of the volumes other tools made.
+    for (image, root) in [
+        ("hd201-512.img", false),
+        ("hd201-2048.img", false),
+        ("hd102-512.img", false),
+        ("win201.img", false),
+        ("hd102-512.img", true),
+        ("win201.img", true),
+        ("win250.img", true),
     ] {
+        let at = if root { "" } else { "churn/" };
         let d = |seed: u64| Data { len: 20, seed };
         let mut steps = Vec::new();
         let mut next = 0usize;
         for round in 0..60usize {
             for _ in 0..20 {
-                steps.push(Step::Create(
-                    format!("churn/name {next:05}"),
-                    d(next as u64),
-                ));
+                steps.push(Step::Create(format!("{at}name {next:05}"), d(next as u64)));
                 next += 1;
             }
             if round >= 1 {
                 for old in (next - 40)..(next - 20) {
-                    steps.push(Step::Remove(format!("churn/name {old:05}")));
+                    steps.push(Step::Remove(format!("{at}name {old:05}")));
                 }
             }
         }
         steps.push(Step::Rename(
-            format!("churn/name {:05}", next - 1),
-            "churn/renamed".into(),
+            format!("{at}name {:05}", next - 1),
+            format!("{at}renamed"),
         ));
         let op = Op {
             name: "churn",
-            setup: vec![Step::Folder("churn".into())],
+            setup: if root {
+                vec![]
+            } else {
+                vec![Step::Folder("churn".into())]
+            },
             steps,
             heavy: false,
         };
@@ -366,7 +372,7 @@ fn outside_images_after_churn() {
         let name = image.trim_end_matches(".img");
         ops::dump(
             &dir,
-            &format!("x7-churn-{name}"),
+            &format!("x7-churn{}-{name}", if root { "root" } else { "" }),
             "udf",
             &target.snapshot(),
             &op.after(),
