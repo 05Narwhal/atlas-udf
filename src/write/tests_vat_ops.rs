@@ -271,6 +271,50 @@ fn lists_follow_one_another() {
     }
 }
 
+/// Virtual blocks an earlier change list freed are used again: a list that
+/// makes 12 files, one that removes them and one that makes 12 others leave
+/// the table the length the first list did (it grew by 12 every time before).
+#[test]
+fn freed_virtual_blocks_are_used_again() {
+    for image in IMAGES {
+        let b = base(image);
+        let target = Arc::new(MemTarget::new(b.bytes.clone()));
+        let mut last = b.last;
+        let mut done = base_steps();
+        let make = |tag: &str| -> Vec<Step> {
+            (0..12)
+                .map(|i| Step::Create(format!("{tag}{i}"), d(30 + i, 200 + i)))
+                .collect()
+        };
+        let lists = [
+            make("a"),
+            (0..12).map(|i| Step::Remove(format!("a{i}"))).collect(),
+            make("b"),
+        ];
+        let mut lens = Vec::new();
+        for (i, steps) in lists.iter().enumerate() {
+            let plan = commit(&target, last, b.end, steps)
+                .unwrap_or_else(|e| panic!("{image} list {i}: {e}"));
+            plan.write_to(&*target).unwrap();
+            last = plan.end_sector - 1;
+            done.extend_from_slice(steps);
+            let after = target.snapshot();
+            let found = problems(&after, last);
+            assert!(found.is_empty(), "{image} list {i}: {found:?}");
+            let udf = mount_recorded(Arc::new(MemSource::new(after)), last).unwrap();
+            let diffs = ops::verify(&udf, &tree_after(&[], &done), true, &b.ignore);
+            assert!(diffs.is_empty(), "{image} list {i}: {diffs:?}");
+            lens.push(
+                mount_append(target.clone(), last, last + 1, b.end)
+                    .unwrap()
+                    .table_len_for_test(),
+            );
+        }
+        assert!(lens[1] >= lens[0], "{image}: {lens:?}");
+        assert_eq!(lens[2], lens[1], "{image}: the table grew: {lens:?}");
+    }
+}
+
 /// What a cut leaves: the old tree or the new one in full, the check clean
 /// either way.
 fn judge(
@@ -615,6 +659,48 @@ fn vat_ops_outside_images() {
             )
             .unwrap();
         }
+    }
+}
+
+/// Discs after three change lists that make, remove and make again (the third
+/// takes the blocks the second freed), for the outside checkers.
+#[test]
+#[ignore = "writes images for the outside checkers"]
+fn vat_reuse_outside_images() {
+    let dir = std::path::PathBuf::from(std::env::var("ATLAS_UDF_OUTSIDE_DIR").unwrap());
+    for image in IMAGES {
+        let b = base(image);
+        let target = Arc::new(MemTarget::new(b.bytes.clone()));
+        let mut last = b.last;
+        let mut done = base_steps();
+        let make = |tag: &str| -> Vec<Step> {
+            (0..12)
+                .map(|i| Step::Create(format!("{tag}{i}"), d(30 + i * 700, 200 + i)))
+                .collect()
+        };
+        let lists = [
+            make("a"),
+            (0..12).map(|i| Step::Remove(format!("a{i}"))).collect(),
+            make("b"),
+        ];
+        for steps in &lists {
+            let plan = commit(&target, last, b.end, steps).unwrap();
+            plan.write_to(&*target).unwrap();
+            last = plan.end_sector - 1;
+            done.extend_from_slice(steps);
+        }
+        let bytes = target.snapshot();
+        let cut = bytes[..usize::try_from((last + 1) * 2048).unwrap()].to_vec();
+        let stem = image.trim_end_matches(".img");
+        ops::dump(
+            &dir,
+            &format!("x7r-{stem}"),
+            "udf",
+            &cut,
+            &tree_after(&[], &done),
+            &[],
+        )
+        .unwrap();
     }
 }
 

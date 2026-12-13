@@ -1311,3 +1311,185 @@ fn a_full_metadata_partition_is_refused_and_leaves_the_volume_clean() {
         assert!(got.iter().all(|&b| b == (i % 251) as u8), "{i}");
     }
 }
+
+/// Names come and go in a folder (a round makes `batch` names and removes all
+/// but `keep` of the earlier ones, now and then renames one): the folder must
+/// not grow with the number of rounds, as the deleted records are given back
+/// when they would make it grow. Returns the folder's final length.
+fn churn(image: &str, rounds: usize, batch: usize, keep: usize) -> (u64, u64) {
+    use atlas_fs_core::fs::FileSystem;
+    let target = Arc::new(MemTarget::new(fixture(image)));
+    let volume = mount_writable(target.clone()).unwrap();
+    let w = volume.writer().unwrap();
+    let t = Default::default();
+    let dir = w.create_dir(volume.root(), "churn", &t).unwrap();
+    let mut live: Vec<String> = Vec::new();
+    let mut next = 0usize;
+    let mut peak = 0u64;
+    for round in 0..rounds {
+        for _ in 0..batch {
+            let name = format!("name {next:05}");
+            let data = vec![(next % 251) as u8; 20];
+            w.create_file(dir, &name, &mut data.as_slice(), 20, &t, &mut |_| {
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+            live.push(name);
+            next += 1;
+        }
+        if round % 3 == 1 {
+            let old = live.remove(0);
+            let node = volume.lookup(dir, &old).unwrap().unwrap();
+            let new = format!("renamed {round:03}");
+            w.rename(node, dir, &new).unwrap();
+            live.push(new);
+        }
+        while live.len() > keep {
+            let name = live.remove(0);
+            let node = volume.lookup(dir, &name).unwrap().unwrap();
+            w.remove(node).unwrap();
+        }
+        peak = peak.max(volume.folder_fill_for_test(dir).0);
+    }
+    assert!(volume.check().unwrap().is_clean(), "{image}");
+    volume.close().unwrap();
+    let again = mount_writable(Arc::new(MemTarget::new(target.snapshot()))).unwrap();
+    assert!(again.check().unwrap().is_clean(), "{image} after remount");
+    let dir = again.lookup(again.root(), "churn").unwrap().unwrap();
+    for name in &live {
+        assert!(
+            again.lookup(dir, name).unwrap().is_some(),
+            "{image}: {name} is gone"
+        );
+    }
+    let mut count = 0;
+    let mut stream = again.read_dir(dir).unwrap();
+    let mut batch_buf = atlas_fs_core::fs::DirBatch::default();
+    loop {
+        batch_buf.clear();
+        let progress = stream.next_batch(&mut batch_buf, 64).unwrap();
+        count += batch_buf.iter().count();
+        if progress == atlas_fs_core::fs::DirProgress::Done {
+            break;
+        }
+    }
+    assert_eq!(count, live.len(), "{image}: the folder holds what is live");
+    (peak, volume_free(&again))
+}
+
+fn volume_free(volume: &super::UdfWrite) -> u64 {
+    volume.free_blocks_for_test()
+}
+
+/// Deleted name records are given back: a folder with 20 names alive stays a
+/// few blocks long through 300 rounds of 20 creates and 20 removes, where it
+/// grew with every round before.
+#[test]
+fn a_folder_with_churn_does_not_grow_with_the_rounds() {
+    for image in [
+        "hd201-512.img",
+        "hd102-512.img",
+        "hd201-2048.img",
+        "win201.img",
+        "win250.img",
+    ] {
+        let (peak, _) = churn(image, 300, 20, 20);
+        // 40 live-or-just-deleted names of at most 56 bytes, a few compactions'
+        // slack: nowhere near the 300 x 20 x 56 = 336 000 bytes it grew to.
+        assert!(peak < 20_000, "{image}: the folder reached {peak} bytes");
+    }
+}
+
+/// The folder is the same size after a long run as after a short one, and the
+/// free space does not shrink with the rounds (the old blocks went back).
+#[test]
+fn compaction_gives_the_old_blocks_back() {
+    let (_, free_short) = churn("hd201-512.img", 40, 20, 20);
+    let (_, free_long) = churn("hd201-512.img", 400, 20, 20);
+    assert!(
+        free_long + 8 >= free_short,
+        "free {free_short} after 40 rounds, {free_long} after 400"
+    );
+}
+
+/// A small (embedded) folder: names come and go and the entry never fills
+/// with deleted records.
+#[test]
+fn an_embedded_folder_with_churn_stays_embedded() {
+    use atlas_fs_core::fs::FileSystem;
+    for image in ["hd201-2048.img", "hd102-512.img"] {
+        let volume = mount_writable(Arc::new(MemTarget::new(fixture(image)))).unwrap();
+        let w = volume.writer().unwrap();
+        let t = Default::default();
+        let dir = w.create_dir(volume.root(), "small", &t).unwrap();
+        for i in 0..60 {
+            let name = format!("n{i}");
+            w.create_dir(dir, &name, &t).unwrap();
+            let node = volume.lookup(dir, &name).unwrap().unwrap();
+            if i >= 2 {
+                w.remove(node).unwrap();
+            }
+        }
+        let (size, _) = volume.folder_fill_for_test(dir);
+        assert!(size < 400, "{image}: {size} bytes for three names");
+        assert!(volume.check().unwrap().is_clean(), "{image}");
+    }
+}
+
+/// A create that compacts its folder, cut at every write in all three modes:
+/// the disc has the folder as it was or with the name, our check clean. The
+/// create is found by running the creates on a volume until one drops the
+/// folder's deleted bytes.
+#[test]
+fn cuts_of_a_create_that_compacts_its_folder() {
+    use atlas_fs_core::fs::FileSystem;
+    use atlas_fs_core::testkit::CutMode;
+    let d = |seed: u64| ops::Data { len: 20, seed };
+    let mut failures = Vec::new();
+    for image in ["hd201-512.img", "hd102-512.img", "hd201-2048.img"] {
+        let mut setup = vec![ops::Step::Folder("c".into())];
+        setup.extend((0..60).map(|i| ops::Step::Create(format!("c/a {i:03}"), d(i as u64))));
+        setup.extend((0..52).map(|i| ops::Step::Remove(format!("c/a {i:03}"))));
+        let probe = Op {
+            name: "probe",
+            setup: setup.clone(),
+            steps: vec![],
+            heavy: false,
+        };
+        let volume = mount_writable(Arc::new(MemTarget::new(fixture(image)))).unwrap();
+        probe.prepare(&volume).unwrap();
+        let node = volume.lookup(volume.root(), "c").unwrap().unwrap();
+        let w = volume.writer().unwrap();
+        let t = Default::default();
+        let mut k = None;
+        for i in 0..200usize {
+            let before = volume.folder_fill_for_test(node).1;
+            let data = vec![7u8; 20];
+            w.create_file(
+                node,
+                &format!("b {i:03}"),
+                &mut data.as_slice(),
+                20,
+                &t,
+                &mut |_| std::ops::ControlFlow::Continue(()),
+            )
+            .unwrap();
+            if volume.folder_fill_for_test(node).1 < before {
+                k = Some(i);
+                break;
+            }
+        }
+        let k = k.unwrap_or_else(|| panic!("{image}: no create compacted the folder"));
+        setup.extend((0..k).map(|i| ops::Step::Create(format!("c/b {i:03}"), d(100 + i as u64))));
+        let op = Op {
+            name: "compacting-create",
+            setup,
+            steps: vec![ops::Step::Create(format!("c/b {k:03}"), d(100 + k as u64))],
+            heavy: false,
+        };
+        for mode in [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector] {
+            failures.extend(cut_one(&op, image, mode));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

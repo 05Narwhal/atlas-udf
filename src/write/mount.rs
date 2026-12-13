@@ -255,6 +255,11 @@ pub(super) struct State {
     /// Every operation but a create clears it in `begin`; a create keeps it
     /// and adds its name only when it succeeded.
     pub(super) names: std::collections::HashMap<Loc, std::collections::HashSet<String>>,
+    /// How many bytes of deleted name records a folder is known to hold (a
+    /// hint: absent means not looked at yet this session; a wrong number only
+    /// makes the folder compact early or late). Removes and renames add to it,
+    /// the first growth of a folder fills it, a compaction sets it to 0.
+    pub(super) deleted: std::collections::HashMap<Loc, u64>,
 }
 
 /// A UDF volume mounted writable.
@@ -554,6 +559,7 @@ fn mount_inner(target: Arc<dyn BlockTarget>, packets: bool) -> Result<UdfWrite> 
         poisoned: false,
         parents: std::collections::HashMap::new(),
         names: std::collections::HashMap::new(),
+        deleted: std::collections::HashMap::new(),
     };
     Ok(UdfWrite {
         fs,

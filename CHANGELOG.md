@@ -13,7 +13,7 @@ Writing, added to the reader. Nothing below changes what the reader accepts, exc
 - **Reader**: the VAT is searched for backwards from the last recorded sector (`mount_recorded`), so a cut write opens at its last whole VAT; the sparing table's original location is the packet's first block in the partition (the first form read it as an absolute sector and was wrong).
 - Fuzz targets `udf_write` and `udf_append`; seeds from `fuzz/make_seeds.py`.
 
-A folder whose entry has no room for another extent (each growth beside files with data is a new one) moves to one new run, crash-safe; an entry's descriptor room is its own header (file entry or extended entry) and extended attributes.
+Deleted name records are given back (a folder that must grow and holds enough of them is rewritten without them, crash-safe), and a write-once volume's unused virtual blocks are the first ones new files take. A folder whose entry has no room for another extent (each growth beside files with data is a new one) moves to one new run, crash-safe; an entry's descriptor room is its own header (file entry or extended entry) and extended attributes.
 
 Not yet: other UDF revisions for new volumes than the `mkudffs` default per medium.
 

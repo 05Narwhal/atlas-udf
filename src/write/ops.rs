@@ -343,6 +343,26 @@ impl UdfWrite {
         self.uses_efe()
     }
 
+    /// The free blocks the bitmaps hold.
+    #[cfg(test)]
+    pub(super) fn free_blocks_for_test(&self) -> u64 {
+        self.state()
+            .maps
+            .iter()
+            .map(|m| u64::from(m.free_count()))
+            .sum()
+    }
+
+    /// A folder's length in bytes and how many bytes of it are deleted records.
+    #[cfg(test)]
+    pub(super) fn folder_fill_for_test(&self, folder: NodeId) -> (u64, u64) {
+        let inner = &self.fs.inner;
+        let loc = Loc::from_node(folder).unwrap();
+        let entry = inner.entry(loc).unwrap();
+        let bytes = self.folder_bytes(&entry).unwrap();
+        (entry.size, Self::deleted_bytes(&bytes))
+    }
+
     /// How many extents a folder holds and how many its entry could.
     #[cfg(test)]
     pub(super) fn folder_extents_for_test(&self, folder: NodeId) -> (usize, usize) {
@@ -708,6 +728,129 @@ impl UdfWrite {
         Ok(data)
     }
 
+    /// The records of a folder without its deleted ones, in order (the
+    /// parent record and every live name). With `sector`, a record whose
+    /// 38-byte head would cross a sector boundary is preceded by the minimal
+    /// deleted record that moves it to the next sector (as `append_fid`
+    /// does). Tag locations are not set. A folder whose records do not fill
+    /// its length exactly is refused.
+    fn strip_deleted(&self, data: &[u8], sector: Option<usize>) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(data.len());
+        let mut pos = 0usize;
+        while pos < data.len() {
+            if pos.saturating_add(38) > data.len() {
+                return Err(Error::unsupported("a folder whose records do not fill it"));
+            }
+            let l_fi = usize::from(data.get(pos.saturating_add(19)).copied().unwrap_or(0));
+            let l_iu = usize::from(le16(data, pos.saturating_add(36)).unwrap_or(0));
+            let total = 38usize
+                .saturating_add(l_iu)
+                .saturating_add(l_fi)
+                .saturating_add(3)
+                & !3;
+            let rec = data
+                .get(pos..pos.saturating_add(total))
+                .ok_or_else(|| Error::unsupported("a folder whose records do not fill it"))?;
+            pos = pos.saturating_add(total);
+            if rec.get(18).copied().unwrap_or(0) & 0x04 != 0 {
+                continue;
+            }
+            if let Some(sec) = sector
+                && out.len().checked_rem(sec).unwrap_or(0).saturating_add(38) > sec
+            {
+                out.extend_from_slice(&self.pad_record()?);
+            }
+            out.extend_from_slice(rec);
+        }
+        Ok(out)
+    }
+
+    /// The minimal deleted record (40 bytes) that moves the next record to the
+    /// next sector.
+    fn pad_record(&self) -> Result<Vec<u8>> {
+        let mut pad = self.build_fid(
+            &self.template()?,
+            &[],
+            0x04,
+            Loc { part: 0, block: 0 },
+            0,
+            0,
+        );
+        pad.truncate(40);
+        Ok(pad)
+    }
+
+    /// How many bytes of deleted records a folder's bytes hold.
+    fn deleted_bytes(data: &[u8]) -> u64 {
+        let mut pos = 0usize;
+        let mut sum = 0u64;
+        while pos.saturating_add(38) <= data.len() {
+            let l_fi = usize::from(data.get(pos.saturating_add(19)).copied().unwrap_or(0));
+            let l_iu = usize::from(le16(data, pos.saturating_add(36)).unwrap_or(0));
+            let total = 38usize
+                .saturating_add(l_iu)
+                .saturating_add(l_fi)
+                .saturating_add(3)
+                & !3;
+            if data.get(pos.saturating_add(18)).copied().unwrap_or(0) & 0x04 != 0 {
+                sum = sum.saturating_add(total as u64);
+            }
+            pos = pos.saturating_add(total);
+        }
+        sum
+    }
+
+    /// Puts `bytes` (the folder's new records, unsealed, the new one last) in
+    /// one new run in place of `old`, then returns the old blocks: the new run
+    /// is written and flushed in the bitmap, the entry rewritten to point at it
+    /// (the commit), the old blocks go back. A cut before the commit leaves
+    /// the old folder (the new run a leak the replay gives back).
+    fn relocate_folder(
+        &self,
+        state: &mut State,
+        folder: Loc,
+        old: &[Run],
+        mut bytes: Vec<u8>,
+        part: u16,
+        links: u16,
+    ) -> Result<()> {
+        let bs = usize::try_from(self.bs()).unwrap_or(2048);
+        let total = (bytes.len() as u64).div_ceil(self.bs()).max(1);
+        let fresh = self.alloc_runs(state, part, total, 1, 0)?;
+        let run = *fresh.first().ok_or_else(|| Error::unsupported("no run"))?;
+        Self::seal_fids(&mut bytes, run.block, bs);
+        let size = bytes.len() as u64;
+        bytes.resize(
+            usize::try_from(total.saturating_mul(self.bs()))
+                .map_err(|_| Error::unsupported("a folder"))?,
+            0,
+        );
+        self.write_at_loc(run.part, run.block, &bytes)?;
+        self.flush_space(state)?;
+        let (form, area) = self.encode_ads(folder.part, &fresh, size);
+        self.rewrite_entry(
+            folder,
+            &Edit {
+                content: Some((form, area)),
+                size: Some(size),
+                lbr: Some(total),
+                links: Some(links),
+                ..Edit::default()
+            },
+        )?;
+        self.target.flush()?;
+        self.give_back(state, old);
+        state.deleted.insert(folder, 0);
+        self.flush_space(state)
+    }
+
+    /// Notes that a record of `total` bytes in `folder` was marked deleted.
+    fn note_deleted(state: &mut State, folder: Loc, total: usize) {
+        if let Some(d) = state.deleted.get_mut(&folder) {
+            *d = d.saturating_add(total as u64);
+        }
+    }
+
     /// Appends `fid` (unsealed) to the folder at `folder` and rewrites its
     /// entry with `links` (the commit of the name). New blocks the folder
     /// needs are taken here and flushed before the entry is rewritten.
@@ -728,11 +871,17 @@ impl UdfWrite {
             let mut data = entry.area.clone();
             data.truncate(usize::try_from(entry.size).unwrap_or(0));
             tag::seal(&mut fid, folder.block);
-            data.extend_from_slice(&fid);
             let header = if entry.extended { 216usize } else { 176 };
-            let used = header
-                .saturating_add(usize::try_from(entry.ea_len).unwrap_or(0))
-                .saturating_add(data.len());
+            let room = header.saturating_add(usize::try_from(entry.ea_len).unwrap_or(0));
+            // The deleted records go when the new one would not fit without
+            // that (an embedded folder is one sector: a rewrite of the entry).
+            if room.saturating_add(data.len()).saturating_add(fid.len()) > sec
+                && let Ok(live) = self.strip_deleted(&data, None)
+            {
+                data = live;
+            }
+            data.extend_from_slice(&fid);
+            let used = room.saturating_add(data.len());
             if used <= sec {
                 let size = data.len() as u64;
                 return self.rewrite_entry(
@@ -750,8 +899,8 @@ impl UdfWrite {
             let runs = self.alloc_runs(state, home, blocks, 1, 0)?;
             let run = *runs.first().ok_or_else(|| Error::unsupported("no run"))?;
             // The records are re-sealed for the block that now holds them.
-            let mut moved = entry.area.clone();
-            moved.truncate(usize::try_from(entry.size).unwrap_or(0));
+            let mut moved = data.clone();
+            moved.truncate(data.len().saturating_sub(fid.len()));
             moved.extend_from_slice(&fid);
             Self::seal_fids(&mut moved, run.block, bs);
             let size = moved.len() as u64;
@@ -815,6 +964,31 @@ impl UdfWrite {
         let last_part = runs.last().map_or(home, |r| r.part);
         let mut new_runs: Vec<Run> = Vec::new();
         if (end as u64) > allocated {
+            // Deleted name records are never reused in place: when they make
+            // up a good part of the folder, the folder is rewritten without
+            // them (into one new run) instead of growing (a quarter of its
+            // length and at least a block, so the cost per operation stays
+            // constant).
+            let known = match state.deleted.get(&folder) {
+                Some(&d) => d,
+                None => {
+                    let d = Self::deleted_bytes(&self.folder_bytes(&entry)?);
+                    state.deleted.insert(folder, d);
+                    d
+                }
+            };
+            if known >= self.bs().max(entry.size / 4) {
+                let mut bytes = self.strip_deleted(&self.folder_bytes(&entry)?, Some(sec))?;
+                let pad = bytes.len().checked_rem(sec).unwrap_or(0).saturating_add(38) > sec;
+                if pad {
+                    bytes.extend_from_slice(&self.pad_record()?);
+                }
+                bytes.extend_from_slice(&fid);
+                match self.relocate_folder(state, folder, &runs, bytes, last_part, links) {
+                    Err(Error::NoSpace { .. }) => {}
+                    other => return other,
+                }
+            }
             let need = (end as u64).saturating_sub(allocated).div_ceil(self.bs());
             let goal = runs.last().map_or(0, |r| r.block.saturating_add(r.blocks));
             let long = runs.iter().any(|r| r.part != folder.part) || last_part != folder.part;
@@ -862,38 +1036,9 @@ impl UdfWrite {
                 // folder moves to one new run, its records sealed for the new
                 // place, and the old blocks go back once the entry points at
                 // the new ones.
-                let total = runs
-                    .iter()
-                    .map(|r| u64::from(r.blocks))
-                    .sum::<u64>()
-                    .saturating_add(need);
-                let fresh = self.alloc_runs(state, last_part, total, 1, 0)?;
-                let run = *fresh.first().ok_or_else(|| Error::unsupported("no run"))?;
                 let mut bytes = self.folder_bytes(&entry)?;
                 bytes.extend_from_slice(&staged);
-                Self::seal_fids(&mut bytes, run.block, bs);
-                let size = bytes.len() as u64;
-                bytes.resize(
-                    usize::try_from(total.saturating_mul(self.bs()))
-                        .map_err(|_| Error::unsupported("a folder"))?,
-                    0,
-                );
-                self.write_at_loc(run.part, run.block, &bytes)?;
-                self.flush_space(state)?;
-                let (form, area) = self.encode_ads(folder.part, &fresh, size);
-                self.rewrite_entry(
-                    folder,
-                    &Edit {
-                        content: Some((form, area)),
-                        size: Some(size),
-                        lbr: Some(total),
-                        links: Some(links),
-                        ..Edit::default()
-                    },
-                )?;
-                self.target.flush()?;
-                self.give_back(state, &runs);
-                return self.flush_space(state);
+                return self.relocate_folder(state, folder, &runs, bytes, last_part, links);
             }
             runs = grown;
         }
@@ -1409,6 +1554,7 @@ impl UdfWrite {
             parent_entry.links
         };
         self.replace_record(parent, &parent_entry, pos, &rec, is_dir.then_some(links))?;
+        Self::note_deleted(state, parent, total);
         self.target.flush()?;
         // The last name is gone: the blocks go back.
         let held = self.blocks_of(&entry)?;
@@ -1532,6 +1678,7 @@ impl UdfWrite {
         // The name goes first (the commit), then the count: a cut between them
         // leaves a count one too high, which the replay at the next write puts right.
         self.replace_record(from, &folder, pos, &rec, None)?;
+        Self::note_deleted(state, from, total);
         self.target.flush()?;
         self.set_link_count(loc, entry.links.saturating_sub(1))?;
         state.files = state.files.saturating_sub(1);
@@ -1665,6 +1812,7 @@ impl UdfWrite {
         tag::seal(&mut rec, at_loc);
         let from_links = moved_dir.then(|| old_folder.links.saturating_sub(1));
         self.replace_record(from, &old_folder, pos, &rec, from_links)?;
+        Self::note_deleted(state, from, total);
         self.target.flush()?;
         state.parents.insert(loc, to);
         self.finish(state)

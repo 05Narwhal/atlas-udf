@@ -22,7 +22,7 @@ use atlas_fs_core::io::block::{BlockSource, BlockTarget, check_range};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_PATCHES: usize = 16;
-const MAX_OPS: usize = 24;
+const MAX_OPS: usize = 64;
 const NAMES: [&str; 8] = [
     "a",
     "bb",

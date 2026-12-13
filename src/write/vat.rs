@@ -124,6 +124,11 @@ pub struct UdfAppend {
     /// Sector of the physical partition's first block.
     part_start: u64,
     table: Vec<u32>,
+    /// Virtual blocks the table on the disc had unused (an earlier change list
+    /// removed what they held), highest first: new entries take the lowest
+    /// before the table grows. Blocks freed by this change list are not here
+    /// (the objects they held are still in its bookkeeping).
+    holes: Vec<u32>,
     header: Vec<u8>,
     /// The UDF 1.50 form: entries, then the identifier (`header`) and the
     /// previous VAT; file entries are FEs and the VAT's file type is 0.
@@ -213,6 +218,14 @@ pub fn mount_append(
         )));
     }
     let previous_vat = vat.icb;
+    let holes: Vec<u32> = vat
+        .table
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|&(_, &p)| p == u32::MAX)
+        .filter_map(|(i, _)| u32::try_from(i).ok())
+        .collect();
     Ok(UdfAppend {
         vpart,
         under,
@@ -220,6 +233,7 @@ pub fn mount_append(
         bs,
         part_start,
         table: vat.table,
+        holes,
         header: vat.header,
         old_form: vat.old,
         previous_vat,
@@ -415,17 +429,39 @@ impl UdfAppend {
         mapped || self.dirs.contains_key(&block) || self.new_files.contains_key(&block)
     }
 
-    /// A new virtual block, to be given its place by `plan`.
-    fn new_virtual(&mut self, count: u32) -> Result<u32> {
+    /// `count` new virtual blocks, to be given their places by `plan`: the
+    /// unused ones of the old table first, then the end of the table.
+    fn new_virtual(&mut self, count: u32) -> Result<Vec<u32>> {
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let Some(hole) = self.holes.pop() else { break };
+            out.push(hole);
+        }
+        let rest = usize::try_from(count)
+            .map_err(|_| too_big())?
+            .saturating_sub(out.len());
         let first = u32::try_from(self.table.len()).map_err(|_| too_big())?;
         let total = self
             .table
             .len()
-            .checked_add(usize::try_from(count).map_err(|_| too_big())?)
+            .checked_add(rest)
             .filter(|&n| n < MAX_STAGED.saturating_mul(64))
             .ok_or_else(too_big)?;
         self.table.resize(total, u32::MAX);
-        Ok(first)
+        out.extend(
+            (0..u32::try_from(rest).map_err(|_| too_big())?).map(|i| first.saturating_add(i)),
+        );
+        Ok(out)
+    }
+
+    /// How many virtual blocks the table holds.
+    #[cfg(test)]
+    pub(super) fn table_len_for_test(&self) -> usize {
+        self.table.len()
+    }
+
+    fn new_virtual_one(&mut self) -> Result<u32> {
+        self.new_virtual(1)?.first().copied().ok_or_else(too_big)
     }
 
     fn next_unique(&mut self) -> u64 {
@@ -519,7 +555,7 @@ impl UdfAppend {
     pub fn create_dir(&mut self, parent: NodeId, name: &str, times: &NewTimes) -> Result<NodeId> {
         let parent = self.virtual_loc(parent)?;
         self.check_new_name(parent, name)?;
-        let virt = self.new_virtual(1)?;
+        let virt = self.new_virtual_one()?;
         let unique = self.next_unique();
         let loc = Loc {
             part: self.vpart,
@@ -565,7 +601,7 @@ impl UdfAppend {
         if self.new_files.len() >= MAX_STAGED {
             return Err(too_big());
         }
-        let virt = self.new_virtual(1)?;
+        let virt = self.new_virtual_one()?;
         let count = self.shape(len, 0)?;
         let unique = self.next_unique();
         let loc = Loc {
@@ -1008,8 +1044,7 @@ impl UdfAppend {
             if vblocks.len() < reused {
                 let more =
                     u32::try_from(reused.saturating_sub(vblocks.len())).map_err(|_| too_big())?;
-                let first = self.new_virtual(more)?;
-                vblocks.extend((0..more).map(|i| first.saturating_add(i)));
+                vblocks.extend(self.new_virtual(more)?);
             }
             let (form, area, count) = if embedded {
                 seal_records(&mut d.data, |_| d.virt);
