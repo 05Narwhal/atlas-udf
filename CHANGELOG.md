@@ -10,6 +10,7 @@ Writing, added to the reader. Nothing below changes what the reader accepts, exc
 - **`AppendPlan` and the write unit**: `with_write_unit` puts the commit and the end of a plan on the medium's write unit (CD-R 1, DVD 16, BD 32), the VAT entry being the last sector. `AppendPlan::then` joins two plans.
 - **`new_volume`**: lays out a new UDF volume for a blank CD-R, DVD-R or BD-R (the `mkudffs --media-type` layout, byte for byte but for times, volume set id and implementation identifiers; UDF 2.01 on CD-R and DVD-R, 2.50 on BD-R) as a plan from sector 0, ready to have the first change list appended with `then`. `BlankMedia::min_track` is a CD-R's 300-sector first track.
 - **Unfinished discs**: a write-once disc whose volume is laid out but has no VAT yet (a first burn cut before its VAT) opens with `Error::Unsupported(UNFINISHED_DISC)`; `is_unfinished_disc` tells it. A VAT that exists but is not whole is still corrupt.
+- **No anchor**: blocks written and no UDF anchor volume descriptor pointer (a first burn cut before its anchor, or another format) is `Error::Corrupt` with `NO_ANCHOR`; `is_no_anchor` tells it, so a caller does not match on the message.
 - **Reader**: the VAT is searched for backwards from the last recorded sector (`mount_recorded`), so a cut write opens at its last whole VAT; the sparing table's original location is the packet's first block in the partition (the first form read it as an absolute sector and was wrong).
 - Fuzz targets `udf_write` and `udf_append`; seeds from `fuzz/make_seeds.py`.
 
