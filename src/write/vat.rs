@@ -131,6 +131,9 @@ pub struct UdfAppend {
     previous_vat: u32,
     first_sector: u64,
     end_sector: u64,
+    /// Sectors in one write unit of the disc (1 for a CD, 16 for a DVD, 32 for a BD); the plan
+    /// starts its commit on a unit and ends on one.
+    unit: u64,
     unique: u64,
     files: u32,
     folders: u32,
@@ -140,6 +143,14 @@ pub struct UdfAppend {
     new_files: BTreeMap<u32, NewFile>,
     changed: BTreeMap<u32, Changed>,
     dirs: BTreeMap<u32, Dir>,
+}
+
+/// Sectors from `at` up to the next multiple of `unit` (0 when `at` is one).
+fn to_unit(at: u64, unit: u64) -> u64 {
+    match at.checked_rem(unit) {
+        Some(r) if r != 0 => unit.saturating_sub(r),
+        _ => 0,
+    }
 }
 
 /// Opens the volume on `source` for appending: `last_recorded` is the last
@@ -214,6 +225,7 @@ pub fn mount_append(
         previous_vat,
         first_sector: next_writable,
         end_sector: end,
+        unit: 1,
         unique: scan.max_unique.saturating_add(1).max(16),
         files: scan.files,
         folders: scan.folders,
@@ -492,6 +504,15 @@ impl UdfAppend {
             target,
             unique,
         )
+    }
+
+    /// Aligns the plan to the disc's write unit in sectors (16 for a DVD ECC block, 32 for a BD
+    /// cluster; 1 for a CD, the default): the commit starts on a unit and the plan ends on one, the
+    /// VAT entry its last sector, so a flush before the commit does not move the next writable
+    /// address. Costs at most two units of zeros.
+    pub fn with_write_unit(mut self, unit: u32) -> Self {
+        self.unit = u64::from(unit.clamp(1, 256));
+        self
     }
 
     /// A new folder in `parent`.
@@ -1048,6 +1069,23 @@ impl UdfAppend {
             });
             cursor = cursor.saturating_add(1);
         }
+        // A drive pads the last write unit when it flushes, so the commit starts on a unit and the
+        // plan ends on one: zeros before the commit, zeros between the table and its entry (the
+        // entry says where the table is), the entry as the last sector of a unit.
+        let unit = self.unit.max(1);
+        if unit > 1 {
+            let pad = to_unit(cursor, unit);
+            if pad > 0 {
+                items.push(PlanItem::Bytes {
+                    sector: cursor,
+                    data: vec![
+                        0u8;
+                        usize::try_from(pad.saturating_mul(bs)).map_err(|_| too_big())?
+                    ],
+                });
+                cursor = cursor.saturating_add(pad);
+            }
+        }
         // The new VAT: counts, previous VAT, the table.
         let mut body = Vec::new();
         if self.old_form {
@@ -1072,7 +1110,7 @@ impl UdfAppend {
         let size = body.len() as u64;
         let head = if self.extended { 216usize } else { 176 };
         let commit_sector;
-        let (form, area, count) = if head.saturating_add(body.len()) <= bsu {
+        let (form, area, count) = if unit == 1 && head.saturating_add(body.len()) <= bsu {
             commit_sector = cursor;
             (AdForm::Embedded, body, 0u32)
         } else {
@@ -1091,6 +1129,19 @@ impl UdfAppend {
             });
             cursor = cursor.saturating_add(u64::from(count));
             let blocks: Vec<u32> = (0..count).map(|i| at.saturating_add(i)).collect();
+            if unit > 1 {
+                let pad = to_unit(cursor.saturating_add(1), unit);
+                if pad > 0 {
+                    items.push(PlanItem::Bytes {
+                        sector: cursor,
+                        data: vec![
+                            0u8;
+                            usize::try_from(pad.saturating_mul(bs)).map_err(|_| too_big())?
+                        ],
+                    });
+                    cursor = cursor.saturating_add(pad);
+                }
+            }
             (AdForm::Short, extents(&blocks, size, bs)?, count)
         };
         let icb_block = phys(cursor)?;

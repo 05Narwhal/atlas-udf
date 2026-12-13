@@ -580,3 +580,50 @@ fn an_image_written_with_write_image_ends_at_its_vat() {
         assert!(udf.lookup(udf.root(), "more").unwrap().is_some(), "{image}");
     }
 }
+
+/// A plan for a drive: the commit starts on a write unit and the plan ends on one with the VAT's
+/// entry as its last sector, so the flush before the commit leaves the next writable address where
+/// the plan expects it. The image reads back as before, on both VAT forms and every medium.
+#[test]
+fn a_unit_aligned_plan_commits_on_a_unit_and_ends_on_one() {
+    for image in IMAGES {
+        for unit in [16u32, 32] {
+            let u = u64::from(unit);
+            let (bytes, last) = disc(image);
+            let end = bytes.len() as u64 / 2048;
+            let target = Arc::new(MemTarget::new(bytes));
+            let mut a = mount_append(target.clone(), last, last + 1, end)
+                .unwrap()
+                .with_write_unit(unit);
+            let root = a.volume().root();
+            let times = NewTimes::default();
+            for (name, data) in [
+                ("one", d(3000, 1)),
+                ("two", d(70_000, 2)),
+                ("none", d(0, 3)),
+            ] {
+                a.create_file(root, name, Arc::new(DataSource(data)), data.len, &times)
+                    .unwrap();
+            }
+            let plan = a.plan().unwrap();
+            assert_eq!(plan.commit_sector % u, 0, "{image} {unit}: commit");
+            assert_eq!(plan.end_sector % u, 0, "{image} {unit}: end");
+            assert!(
+                plan.end_sector - plan.commit_sector >= 2,
+                "{image}: table and entry"
+            );
+            plan.write_to(&*target).unwrap();
+            let udf = mount_recorded(
+                Arc::new(MemSource::new(target.snapshot())),
+                plan.end_sector - 1,
+            )
+            .unwrap();
+            for name in ["one", "two", "none"] {
+                assert!(
+                    udf.lookup(udf.root(), name).is_ok(),
+                    "{image} {unit}: {name}"
+                );
+            }
+        }
+    }
+}
