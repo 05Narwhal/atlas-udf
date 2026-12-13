@@ -28,6 +28,7 @@
 
 mod bitmap;
 mod mount;
+mod new_volume;
 mod ops;
 mod packet;
 mod plan;
@@ -36,11 +37,14 @@ mod tag;
 mod vat;
 
 pub use mount::{UdfWrite, mount_writable};
+pub use new_volume::{BlankMedia, BlankVolume, NewVolume, new_volume};
 pub use plan::{AppendPlan, Chunk, PlanItem};
 pub use vat::{UdfAppend, check_append, mount_append};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_new_volume;
 #[cfg(test)]
 mod tests_ops;
 #[cfg(test)]

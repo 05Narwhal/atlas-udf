@@ -378,5 +378,7 @@ fn a_1_50_vat_without_its_identifier_is_not_a_vat() {
     let mut damaged = image;
     damaged[vat + at + 3] ^= 0x20;
     reseal(&mut damaged, vat, 42);
-    assert!(mount(Arc::new(MemSource::new(damaged))).is_err());
+    let e = mount(Arc::new(MemSource::new(damaged))).err().unwrap();
+    // Damage, not a disc waiting for its first VAT.
+    assert!(!crate::is_unfinished_disc(&e), "{e}");
 }

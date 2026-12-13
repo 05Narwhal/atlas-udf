@@ -86,6 +86,24 @@ impl PlanItem {
 }
 
 impl AppendPlan {
+    /// This plan, then `next`, which starts where this one ends (a new
+    /// volume and the files put on it): one plan from this one's first sector
+    /// to the end of `next`, committed where `next` commits. This plan's own
+    /// VAT is then an ordinary part of the stream: a cut inside `next` opens
+    /// the disc as the new volume, empty.
+    pub fn then(mut self, next: AppendPlan) -> Result<AppendPlan> {
+        if self.sector_size != next.sector_size || next.first_sector != self.end_sector {
+            return Err(Error::unsupported(
+                "an append plan that does not start where the one before it ends",
+            ));
+        }
+        self.items.extend(next.items);
+        self.end_sector = next.end_sector;
+        self.commit_sector = next.commit_sector;
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Sectors the plan writes.
     pub fn sectors(&self) -> u64 {
         self.end_sector.saturating_sub(self.first_sector)

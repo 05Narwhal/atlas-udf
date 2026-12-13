@@ -239,7 +239,11 @@ fn walk(fs: &dyn FileSystem, dir: NodeId, out: &mut Vec<Known>, depth: usize) {
 fuzz_target!(|data: &[u8]| {
     let mut input = Input(data);
     let vols = volumes();
-    let vol = &vols[usize::from(input.byte()) % vols.len()];
+    // One byte names the volume and the write unit (1, 16 or 32 sectors: a CD, a DVD
+    // or a BD), so an input written before the unit existed keeps its meaning (unit 1).
+    let pick_volume = usize::from(input.byte());
+    let vol = &vols[pick_volume % vols.len()];
+    let unit = [1u32, 16, 32][pick_volume / vols.len() % 3];
     let overlay = Arc::new(Overlay {
         base: vol.bytes.clone(),
         pieces: Mutex::new(Pieces::new()),
@@ -272,6 +276,7 @@ fuzz_target!(|data: &[u8]| {
             return;
         }
     };
+    let mut a = a.with_write_unit(unit);
     let times = NewTimes::default();
     let root = a.volume().root();
     let mut known: Vec<Known> = Vec::new();
@@ -349,6 +354,27 @@ fuzz_target!(|data: &[u8]| {
         Ok(())
     })
     .unwrap();
+    // The commit starts on a write unit and the plan ends on one: a drive pads a
+    // partly written unit when it is flushed.
+    let mut first_commit = None;
+    plan.stream(64, &mut |chunk| {
+        if chunk.commit && first_commit.is_none() {
+            first_commit = Some(chunk.sector);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(first_commit, Some(plan.commit_sector));
+    assert_eq!(
+        plan.commit_sector % u64::from(unit),
+        0,
+        "the commit starts inside a unit"
+    );
+    assert_eq!(
+        plan.end_sector % u64::from(unit),
+        0,
+        "the plan ends inside a unit"
+    );
     // The overlay fails only a write outside the disc: that is the bug.
     plan.write_to(&*overlay).unwrap();
     for (at, piece) in overlay.pieces.lock().unwrap().iter() {

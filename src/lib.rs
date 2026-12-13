@@ -393,6 +393,16 @@ struct Vat {
 
 /// The most blocks below the last recorded one searched for a whole VAT.
 const MAX_VAT_SCAN: u64 = 1 << 19;
+
+/// The reason of the `Error::Unsupported` a write-once disc opens with when its
+/// volume structures are whole and no VAT was written yet: a first burn that
+/// was cut before its VAT, not damage. [`is_unfinished_disc`] tells it.
+pub const UNFINISHED_DISC: &str = "an unfinished UDF disc: the volume is laid out but its first virtual allocation table was not written";
+
+/// Whether `error` is the unfinished-disc answer of a write-once mount.
+pub fn is_unfinished_disc(error: &Error) -> bool {
+    matches!(error, Error::Unsupported(why) if why == UNFINISHED_DISC)
+}
 /// The largest VAT read (4 bytes per virtual block).
 const MAX_VAT_BYTES: u64 = 64 * 1024 * 1024;
 /// The 2.00+ VAT header without implementation use.
@@ -1360,6 +1370,16 @@ fn try_vat(inner: &Inner, under: u16, block: u32) -> Option<Vat> {
     None
 }
 
+/// Whether the 16-byte tag's checksum (byte 4) is the sum of the others.
+fn tag_checksum_ok(tag: &[u8]) -> bool {
+    let sum = tag
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != 4)
+        .fold(0u8, |a, (_, b)| a.wrapping_add(*b));
+    tag.get(4) == Some(&sum)
+}
+
 /// The last whole VAT at or below byte `end` of the physical partition that
 /// starts at byte `start` (partition `under`): a cut write leaves sectors
 /// after the last VAT, so the search goes back from the end, read in runs,
@@ -1369,6 +1389,7 @@ fn find_vat(inner: &Inner, under: u16, start: u64, end: u64) -> Result<Vat> {
     let top = end.saturating_sub(start).checked_div(bs).unwrap_or(0);
     let lowest = top.saturating_sub(MAX_VAT_SCAN);
     let run = 64u64;
+    let mut vat_like = false;
     let mut hi = top;
     while hi > lowest {
         let lo = hi.saturating_sub(run).max(lowest);
@@ -1395,6 +1416,15 @@ fn find_vat(inner: &Inner, under: u16, start: u64, end: u64) -> Result<Vat> {
             if id != Some(TAG_FE) && id != Some(TAG_EFE) {
                 continue;
             }
+            // A file entry of type 248 (2.00 and later), or a plain one of type
+            // 0 (1.50), whose tag is sound and that is not a whole VAT: a VAT
+            // that was damaged, not a disc waiting for its first one.
+            if let Some(tag) = buf.get(off..off.saturating_add(16))
+                && matches!(buf.get(off.saturating_add(27)), Some(&248) | Some(&0))
+                && tag_checksum_ok(tag)
+            {
+                vat_like = true;
+            }
             if let Some(vat) = u32::try_from(block)
                 .ok()
                 .and_then(|b| try_vat(inner, under, b))
@@ -1404,10 +1434,17 @@ fn find_vat(inner: &Inner, under: u16, start: u64, end: u64) -> Result<Vat> {
         }
         hi = lo;
     }
-    Err(corrupt(
-        Location::Unspecified,
-        CorruptKind::Other("no whole UDF virtual allocation table near the last recorded sector"),
-    ))
+    if vat_like {
+        return Err(corrupt(
+            Location::Unspecified,
+            CorruptKind::Other(
+                "no whole UDF virtual allocation table near the last recorded sector",
+            ),
+        ));
+    }
+    // The volume structures are whole and nothing in the search range is a
+    // VAT: a first burn that was cut before its VAT, not damage.
+    Err(Error::unsupported(UNFINISHED_DISC))
 }
 
 fn mount_with(source: Arc<dyn BlockSource>, last_recorded: Option<u64>) -> Result<(Udf, Facts)> {
@@ -1884,7 +1921,8 @@ impl FileSystem for Udf {
 
 mod write;
 pub use write::{
-    AppendPlan, Chunk, PlanItem, UdfAppend, UdfWrite, check_append, mount_append, mount_writable,
+    AppendPlan, BlankMedia, BlankVolume, Chunk, NewVolume, PlanItem, UdfAppend, UdfWrite,
+    check_append, mount_append, mount_writable, new_volume,
 };
 
 #[cfg(test)]
