@@ -466,3 +466,17 @@ fn a_1_50_vat_without_its_identifier_is_not_a_vat() {
     // Damage, not a disc waiting for its first VAT.
     assert!(!crate::is_unfinished_disc(&e), "{e}");
 }
+
+/// Blocks written and no UDF structure at all (a first burn cut before its anchor, or a disc in
+/// another format): the answer is the typed no-anchor one, and neither damage nor an unfinished
+/// disc (F8's burn tells the person apart with these two predicates).
+#[test]
+fn a_disc_with_data_and_no_anchor_is_told_by_its_own_predicate() {
+    let e = mount(Arc::new(MemSource::new(vec![0x5a; 300 * 2048])))
+        .err()
+        .unwrap();
+    assert!(crate::is_no_anchor(&e), "{e}");
+    assert!(!crate::is_unfinished_disc(&e), "{e}");
+    // An error of another kind is neither.
+    assert!(!crate::is_no_anchor(&Error::unsupported("x")));
+}

@@ -403,6 +403,16 @@ pub const UNFINISHED_DISC: &str = "an unfinished UDF disc: the volume is laid ou
 pub fn is_unfinished_disc(error: &Error) -> bool {
     matches!(error, Error::Unsupported(why) if why == UNFINISHED_DISC)
 }
+
+/// The reason of the corruption a mount reports when no anchor volume descriptor pointer
+/// was found: blocks written and no UDF volume (a first burn cut before its anchor, or another
+/// format). [`is_no_anchor`] tells it.
+pub const NO_ANCHOR: &str = "no UDF anchor volume descriptor pointer";
+
+/// Whether `error` is the no-anchor answer of a mount.
+pub fn is_no_anchor(error: &Error) -> bool {
+    matches!(error, Error::Corrupt(c) if matches!(c.kind, CorruptKind::Other(why) if why == NO_ANCHOR))
+}
 /// The largest VAT read (4 bytes per virtual block).
 const MAX_VAT_BYTES: u64 = 64 * 1024 * 1024;
 /// The 2.00+ VAT header without implementation use.
@@ -1076,7 +1086,7 @@ fn find_anchor(source: &dyn BlockSource) -> Result<Anchor> {
     }
     Err(corrupt(
         Location::Unspecified,
-        CorruptKind::Other("no UDF anchor volume descriptor pointer"),
+        CorruptKind::Other(NO_ANCHOR),
     ))
 }
 
