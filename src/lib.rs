@@ -1492,6 +1492,11 @@ fn mount_with(source: Arc<dyn BlockSource>, last_recorded: Option<u64>) -> Resul
             })?;
         let start = u64::from(start).saturating_mul(ss);
         if start >= size {
+            // A write-once disc cut after its volume structures and before anything of its
+            // partition was recorded: a first burn that did not get as far as its first VAT.
+            if last_recorded.is_some() {
+                return Err(Error::unsupported(UNFINISHED_DISC));
+            }
             return Err(out_of_range("partition start", start, "volume size", size));
         }
         Ok(PartMap::Physical {
