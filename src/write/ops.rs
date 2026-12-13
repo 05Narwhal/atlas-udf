@@ -343,6 +343,19 @@ impl UdfWrite {
         self.uses_efe()
     }
 
+    /// How many extents a folder holds and how many its entry could.
+    #[cfg(test)]
+    pub(super) fn folder_extents_for_test(&self, folder: NodeId) -> (usize, usize) {
+        let inner = &self.fs.inner;
+        let loc = Loc::from_node(folder).unwrap();
+        let entry = inner.entry(loc).unwrap();
+        let (list, _) = extents(inner, &entry).unwrap();
+        (
+            list.len(),
+            self.max_ads(list.iter().any(|e| e.0 != loc.part)),
+        )
+    }
+
     /// Does the volume write extended entries (the root folder's kind)?
     fn uses_efe(&self) -> bool {
         self.fs
@@ -474,7 +487,8 @@ impl UdfWrite {
     /// The most allocation descriptors an entry holds in one sector.
     fn max_ads(&self, long: bool) -> usize {
         let room = self.tss().min(usize::try_from(self.bs()).unwrap_or(512));
-        room.saturating_sub(176)
+        let header = if self.uses_efe() { 216 } else { 176 };
+        room.saturating_sub(header)
             .checked_div(if long { 16 } else { 8 })
             .unwrap_or(0)
     }
@@ -663,6 +677,15 @@ impl UdfWrite {
         Ok((data, out))
     }
 
+    /// A folder's bytes, all of them (deleted records too).
+    fn folder_bytes(&self, entry: &Entry) -> Result<Vec<u8>> {
+        let src = self.fs.inner.content(entry)?;
+        let mut data =
+            vec![0u8; usize::try_from(src.len()).map_err(|_| Error::unsupported("a folder"))?];
+        src.read_at(0, &mut data)?;
+        Ok(data)
+    }
+
     /// Appends `fid` (unsealed) to the folder at `folder` and rewrites its
     /// entry with `links` (the commit of the name). New blocks the folder
     /// needs are taken here and flushed before the entry is rewritten.
@@ -768,7 +791,8 @@ impl UdfWrite {
         staged.extend_from_slice(&fid);
         let end = pos.saturating_add(staged.len());
         let last_part = runs.last().map_or(home, |r| r.part);
-        let new_runs: Vec<Run> = if (end as u64) > allocated {
+        let mut new_runs: Vec<Run> = Vec::new();
+        if (end as u64) > allocated {
             let need = (end as u64).saturating_sub(allocated).div_ceil(self.bs());
             let goal = runs.last().map_or(0, |r| r.block.saturating_add(r.blocks));
             let long = runs.iter().any(|r| r.part != folder.part) || last_part != folder.part;
@@ -776,34 +800,77 @@ impl UdfWrite {
             // Exactly what is needed, next to the last extent when it is free:
             // every block is accounted for by the extents, which add up to the
             // folder's length (the extents stay few by merging).
-            let got = self.alloc_runs(state, last_part, need, room.max(1), goal)?;
-            // The first new run joins the last extent when it is next to it.
-            let mut out = Vec::new();
-            for run in got {
-                match runs.last_mut() {
-                    Some(last)
-                        if last.part == run.part
-                            && last.block.saturating_add(last.blocks) == run.block
-                            && u64::from(last.blocks).saturating_add(u64::from(run.blocks))
-                                <= MAX_EXTENT.checked_div(self.bs()).unwrap_or(1) =>
-                    {
-                        last.blocks = last.blocks.saturating_add(run.blocks);
+            let mut grown = runs.clone();
+            let got = self.alloc_runs(state, last_part, need, room.max(1), goal);
+            let fits = match got {
+                Ok(got) => {
+                    for run in got {
+                        match grown.last_mut() {
+                            Some(last)
+                                if last.part == run.part
+                                    && last.block.saturating_add(last.blocks) == run.block
+                                    && u64::from(last.blocks)
+                                        .saturating_add(u64::from(run.blocks))
+                                        <= MAX_EXTENT.checked_div(self.bs()).unwrap_or(1) =>
+                            {
+                                last.blocks = last.blocks.saturating_add(run.blocks);
+                            }
+                            _ => grown.push(run),
+                        }
+                        new_runs.push(run);
                     }
-                    _ => runs.push(run),
+                    if grown.len() > self.max_ads(grown.iter().any(|r| r.part != folder.part)) {
+                        self.give_back(state, &new_runs);
+                        false
+                    } else {
+                        true
+                    }
                 }
-                out.push(run);
+                Err(Error::NoSpace {
+                    what: "too fragmented",
+                    ..
+                }) => false,
+                Err(e) => return Err(e),
+            };
+            if !fits {
+                // The extents ran out (data takes the block next to the
+                // folder's end, so every growth is a new extent): the whole
+                // folder moves to one new run, its records sealed for the new
+                // place, and the old blocks go back once the entry points at
+                // the new ones.
+                let total = runs
+                    .iter()
+                    .map(|r| u64::from(r.blocks))
+                    .sum::<u64>()
+                    .saturating_add(need);
+                let fresh = self.alloc_runs(state, last_part, total, 1, 0)?;
+                let run = *fresh.first().ok_or_else(|| Error::unsupported("no run"))?;
+                let mut bytes = self.folder_bytes(&entry)?;
+                bytes.extend_from_slice(&staged);
+                Self::seal_fids(&mut bytes, run.block, bs);
+                let size = bytes.len() as u64;
+                bytes.resize(
+                    usize::try_from(total.saturating_mul(self.bs())).unwrap_or(0),
+                    0,
+                );
+                self.write_at_loc(run.part, run.block, &bytes)?;
+                self.flush_space(state)?;
+                let (form, area) = self.encode_ads(folder.part, &fresh, size);
+                self.rewrite_entry(
+                    folder,
+                    &Edit {
+                        content: Some((form, area)),
+                        size: Some(size),
+                        lbr: Some(total),
+                        links: Some(links),
+                        ..Edit::default()
+                    },
+                )?;
+                self.target.flush()?;
+                self.give_back(state, &runs);
+                return self.flush_space(state);
             }
-            out
-        } else {
-            Vec::new()
-        };
-        if runs.len() > self.max_ads(runs.iter().any(|r| r.part != folder.part)) {
-            self.give_back(state, &new_runs);
-            return Err(Error::NoSpace {
-                needed: runs.len() as u64,
-                free: 0,
-                what: "too fragmented",
-            });
+            runs = grown;
         }
         // Tag location: the block that holds the record's first byte.
         let place = |off: usize| -> Option<(Run, u32, usize)> {

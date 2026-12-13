@@ -181,6 +181,15 @@ fn cuts_of_named(
         if !small(&op, image) || op.name == "create-large" {
             continue;
         }
+        failures.extend(cut_one(&op, image, mode));
+    }
+    failures
+}
+
+/// One operation cut at every write on one image: what failed.
+fn cut_one(op: &Op, image: &str, mode: atlas_fs_core::testkit::CutMode) -> Vec<String> {
+    let mut failures = Vec::new();
+    {
         let fresh = Arc::new(MemTarget::new(fixture(image)));
         let ignore = ops::top_names(&mount_writable(fresh.clone()).unwrap()).unwrap();
         {
@@ -199,7 +208,7 @@ fn cuts_of_named(
                 result.and(closed)
             },
             &mut |after, bytes: &[u8]| {
-                judge(&op, &ignore, bytes).map_err(|e| format!("{e} (after {after} writes)"))
+                judge(op, &ignore, bytes).map_err(|e| format!("{e} (after {after} writes)"))
             },
         );
         match result {
@@ -1027,10 +1036,9 @@ fn the_name_cache_follows_every_operation() {
 
 /// Rule 11 again, for files that own data blocks (the many-files operation's
 /// 16-byte files lie inside their entries): the data search and the entry
-/// search must not grow with the blocks already used either. (A folder that
-/// grows beside such files ends with more extents than its entry holds past
-/// about 1300 names with data: 1600 fail; an open item, so the count stays at
-/// 1200.)
+/// search must not grow with the blocks already used either. A folder that
+/// grows beside such files takes a new extent with every growth until its
+/// entry is full and the folder moves: 2400 names here (1600 failed before).
 #[test]
 fn creating_many_files_with_data_is_not_quadratic() {
     let time = |n: u32| {
@@ -1057,9 +1065,120 @@ fn creating_many_files_with_data_is_not_quadratic() {
         volume.close().unwrap();
         start.elapsed().as_secs_f64()
     };
-    let (small, large) = (time(150), time(1200));
+    let (small, large) = (time(300), time(2400));
     assert!(
         large < small * 8.0 * 3.0 + 0.5,
-        "150 creates with data took {small:.3} s, 1200 took {large:.3} s"
+        "300 creates with data took {small:.3} s, 2400 took {large:.3} s"
     );
+}
+
+/// Names with a little data each, until the folder's entry holds as many
+/// extents as it can (each growth of the folder is a new extent: the data of
+/// the file made just before sits in the block next to the folder's end).
+/// Returns how many names that took on the volume.
+fn names_until_the_extents_are_full(image: &str) -> usize {
+    use atlas_fs_core::fs::FileSystem;
+    let volume = mount_writable(Arc::new(MemTarget::new(fixture(image)))).unwrap();
+    let w = volume.writer().unwrap();
+    let t = Default::default();
+    let dir = w.create_dir(volume.root(), "many", &t).unwrap();
+    for i in 0..3000usize {
+        let (have, room) = volume.folder_extents_for_test(dir);
+        if have >= room {
+            return i;
+        }
+        let data = vec![7u8; 600];
+        w.create_file(
+            dir,
+            &format!("file {i:05}"),
+            &mut data.as_slice(),
+            600,
+            &t,
+            &mut |_| std::ops::ControlFlow::Continue(()),
+        )
+        .unwrap();
+    }
+    panic!("the folder never ran out of extents");
+}
+
+/// A folder whose entry has no room for another extent moves to one run: the
+/// next name is taken, the extents are one, the records read back under their
+/// names, and the check is clean (the old blocks went back).
+#[test]
+fn a_folder_that_outgrows_its_extents_moves_to_one_run() {
+    use atlas_fs_core::fs::FileSystem;
+    for image in ["hd201-512.img", "hd102-512.img", "hd201-2048.img"] {
+        let n = names_until_the_extents_are_full(image);
+        let target = Arc::new(MemTarget::new(fixture(image)));
+        let volume = mount_writable(target.clone()).unwrap();
+        let w = volume.writer().unwrap();
+        let t = Default::default();
+        let dir = w.create_dir(volume.root(), "many", &t).unwrap();
+        let file = |i: usize| {
+            let data = vec![(i % 251) as u8; 600];
+            w.create_file(
+                dir,
+                &format!("file {i:05}"),
+                &mut data.as_slice(),
+                600,
+                &t,
+                &mut |_| std::ops::ControlFlow::Continue(()),
+            )
+        };
+        for i in 0..n {
+            file(i).unwrap();
+        }
+        let (have, room) = volume.folder_extents_for_test(dir);
+        assert_eq!(have, room, "{image}: the entry is full");
+        // Names past the limit: the folder moves, and again once it is full.
+        for i in n..n + 40 {
+            file(i).unwrap_or_else(|e| panic!("{image}: name {i}: {e}"));
+        }
+        let (after, _) = volume.folder_extents_for_test(dir);
+        assert!(after < room / 2, "{image}: {after} extents after the move");
+        assert!(volume.check().unwrap().is_clean(), "{image}");
+        volume.close().unwrap();
+        // Every name reads back.
+        let again = mount_writable(Arc::new(MemTarget::new(target.snapshot()))).unwrap();
+        let again_dir = again.lookup(again.root(), "many").unwrap().unwrap();
+        for i in 0..n + 40 {
+            let node = again
+                .lookup(again_dir, &format!("file {i:05}"))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{image}: name {i} is gone"));
+            let s = again.open(node, atlas_fs_core::fs::Stream::Data).unwrap();
+            let mut got = vec![0u8; 600];
+            assert_eq!(s.len(), 600, "{image}: {i}");
+            atlas_fs_core::io::block::BlockSource::read_at(&*s, 0, &mut got).unwrap();
+            assert!(got.iter().all(|&b| b == (i % 251) as u8), "{image}: {i}");
+        }
+        assert!(again.check().unwrap().is_clean(), "{image} after remount");
+    }
+}
+
+/// The create that moves the folder, cut at every write in all three modes:
+/// the disc has the old folder or the new one with the name, our check clean.
+#[test]
+fn cuts_of_the_move_of_a_full_folder() {
+    use atlas_fs_core::testkit::CutMode;
+    let mut failures = Vec::new();
+    for image in ["hd201-512.img", "hd201-2048.img"] {
+        let n = names_until_the_extents_are_full(image);
+        let d = |seed: u64| ops::Data { len: 600, seed };
+        let mut setup = vec![ops::Step::Folder("many".into())];
+        setup.extend((0..n).map(|i| ops::Step::Create(format!("many/file {i:05}"), d(i as u64))));
+        let op = Op {
+            name: "full-folder-grows",
+            setup,
+            steps: vec![ops::Step::Create(
+                "many/the one that moves it".into(),
+                d(9999),
+            )],
+            heavy: false,
+        };
+        for mode in [CutMode::Fail, CutMode::DropSilently, CutMode::TearSector] {
+            failures.extend(cut_one(&op, image, mode));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
