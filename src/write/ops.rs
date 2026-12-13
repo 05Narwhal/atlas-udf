@@ -352,7 +352,8 @@ impl UdfWrite {
         let (list, _) = extents(inner, &entry).unwrap();
         (
             list.len(),
-            self.max_ads(list.iter().any(|e| e.0 != loc.part)),
+            self.max_ads_at(loc, list.iter().any(|e| e.0 != loc.part))
+                .unwrap(),
         )
     }
 
@@ -491,6 +492,27 @@ impl UdfWrite {
         room.saturating_sub(header)
             .checked_div(if long { 16 } else { 8 })
             .unwrap_or(0)
+    }
+
+    /// The most descriptors the entry at `loc` holds as it is: its own header
+    /// (a file entry or an extended one) and the extended attributes another
+    /// system may have left in it.
+    pub(super) fn max_ads_at(&self, loc: Loc, long: bool) -> Result<usize> {
+        let bs = usize::try_from(self.bs()).unwrap_or(512);
+        let buf = self.fs.inner.read_at_loc(loc, self.bs())?;
+        let (header, ea_at) = match verify_tag(&buf, Some(loc.block)) {
+            Some(TAG_FE) => (176usize, 168usize),
+            Some(crate::TAG_EFE) => (216, 208),
+            _ => return Err(Error::unsupported("a damaged file entry")),
+        };
+        let ea_len = usize::try_from(le32(&buf, ea_at).unwrap_or(0)).unwrap_or(usize::MAX);
+        Ok(self
+            .tss()
+            .min(bs)
+            .saturating_sub(header)
+            .saturating_sub(ea_len)
+            .checked_div(if long { 16 } else { 8 })
+            .unwrap_or(0))
     }
 
     /// Copies `len` bytes from `data` into `runs`, in chunks.
@@ -796,7 +818,7 @@ impl UdfWrite {
             let need = (end as u64).saturating_sub(allocated).div_ceil(self.bs());
             let goal = runs.last().map_or(0, |r| r.block.saturating_add(r.blocks));
             let long = runs.iter().any(|r| r.part != folder.part) || last_part != folder.part;
-            let room = self.max_ads(long).saturating_sub(runs.len());
+            let room = self.max_ads_at(folder, long)?.saturating_sub(runs.len());
             // Exactly what is needed, next to the last extent when it is free:
             // every block is accounted for by the extents, which add up to the
             // folder's length (the extents stay few by merging).
@@ -819,7 +841,9 @@ impl UdfWrite {
                         }
                         new_runs.push(run);
                     }
-                    if grown.len() > self.max_ads(grown.iter().any(|r| r.part != folder.part)) {
+                    if grown.len()
+                        > self.max_ads_at(folder, grown.iter().any(|r| r.part != folder.part))?
+                    {
                         self.give_back(state, &new_runs);
                         false
                     } else {
@@ -850,7 +874,8 @@ impl UdfWrite {
                 Self::seal_fids(&mut bytes, run.block, bs);
                 let size = bytes.len() as u64;
                 bytes.resize(
-                    usize::try_from(total.saturating_mul(self.bs())).unwrap_or(0),
+                    usize::try_from(total.saturating_mul(self.bs()))
+                        .map_err(|_| Error::unsupported("a folder"))?,
                     0,
                 );
                 self.write_at_loc(run.part, run.block, &bytes)?;

@@ -262,3 +262,56 @@ fn outside_cut_images() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+/// Images whose folder moved to one new run (its entry had no room for
+/// another extent), then a rename and a remove on the same mount, for the
+/// outside checkers: `x7-fullfolder-<volume>.img` with an `expect.json`.
+/// Run: `cargo test --release --lib outside_images_after_a_folder_move -- --ignored`.
+#[test]
+#[ignore = "writes images for the outside checkers"]
+fn outside_images_after_a_folder_move() {
+    let dir = std::path::PathBuf::from(std::env::var("ATLAS_UDF_OUTSIDE_DIR").unwrap());
+    for image in [
+        "hd201-512.img",
+        "hd201-2048.img",
+        "hd102-512.img",
+        "win201.img",
+    ] {
+        let n = super::tests_ops::names_until_the_extents_are_full(image);
+        let d = |seed: u64| Data { len: 600, seed };
+        let mut steps: Vec<Step> = (n..n + 40)
+            .map(|i| Step::Create(format!("many/file {i:05}"), d(i as u64)))
+            .collect();
+        steps.push(Step::Rename(
+            "many/file 00003".into(),
+            "many/renamed after the move".into(),
+        ));
+        steps.push(Step::Remove(format!("many/file {:05}", n - 1)));
+        steps.push(Step::Remove(format!("many/file {:05}", n + 7)));
+        let mut setup = vec![Step::Folder("many".into())];
+        setup.extend((0..n).map(|i| Step::Create(format!("many/file {i:05}"), d(i as u64))));
+        let op = Op {
+            name: "full-folder",
+            setup,
+            steps,
+            heavy: false,
+        };
+        let target = Arc::new(MemTarget::new(fixture(image)));
+        let volume = mount_writable(target.clone()).unwrap();
+        op.prepare(&volume).unwrap();
+        let whole = op.after();
+        op.run(&volume).unwrap();
+        assert!(volume.check().unwrap().is_clean(), "{image}");
+        volume.close().unwrap();
+        let name = image.trim_end_matches(".img");
+        ops::dump(
+            &dir,
+            &format!("x7-fullfolder-{name}"),
+            "udf",
+            &target.snapshot(),
+            &whole,
+            &[],
+        )
+        .unwrap();
+    }
+}

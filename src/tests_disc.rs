@@ -241,6 +241,90 @@ fn a_remapped_packet_is_read_from_its_spare() {
     assert_eq!(read(fixed).as_ref(), Some(&want));
 }
 
+/// A write that touches a remapped packet goes to the packet's spare: the
+/// writer's offsets are the sectors the data really lies in (the reader
+/// follows the table), the whole spare packet is written, and the original
+/// stays as it was. The control (no table entry) writes the original.
+#[test]
+fn a_write_into_a_remapped_packet_lands_in_its_spare() {
+    use atlas_fs_core::fs::FileSystemWrite;
+    use atlas_fs_core::io::block::MemTarget;
+    let image = fixture("cdrw");
+    let (entry_sector, want) = {
+        let fs = mount(Arc::new(MemSource::new(image.clone()))).unwrap();
+        let a = fs.lookup(fs.root(), "a.bin").unwrap().unwrap();
+        let src = fs.open(a, Stream::Data).unwrap();
+        let mut b = vec![0u8; usize::try_from(src.len()).unwrap()];
+        src.read_at(0, &mut b).unwrap();
+        (
+            1312 + usize::try_from(Loc::from_node(a).unwrap().block).unwrap(),
+            b,
+        )
+    };
+    let packet = entry_sector - entry_sector % 32;
+    assert_eq!(packet % 32, 0);
+    let rename = |bytes: Vec<u8>| -> Vec<u8> {
+        let target = Arc::new(MemTarget::new(bytes));
+        let volume = write::mount_writable(target.clone()).unwrap();
+        let a = volume.lookup(volume.root(), "a.bin").unwrap().unwrap();
+        volume.rename(a, volume.root(), "b.bin").unwrap();
+        assert!(volume.check().unwrap().is_clean());
+        volume.close().unwrap();
+        target.snapshot()
+    };
+    let span = packet * BS..(packet + 32) * BS;
+    let spare = 288 * BS..(288 + 32) * BS;
+    // Control: unmoved, the rename writes the packet that holds the entry.
+    let plain = rename(image.clone());
+    assert_ne!(
+        &plain[span.clone()],
+        &image[span.clone()],
+        "the entry's packet"
+    );
+    // Moved: the packet lives at 288, the original is zeros.
+    let mut moved = image.clone();
+    moved.copy_within(span.clone(), spare.start);
+    moved[span.clone()].fill(0);
+    remap(
+        &mut moved,
+        &[160, 32736],
+        0,
+        u32::try_from(packet - 1312).unwrap(),
+        288,
+    );
+    let after = rename(moved.clone());
+    assert_ne!(
+        &after[spare.clone()],
+        &moved[spare.clone()],
+        "the spare was written"
+    );
+    assert!(
+        after[span.clone()].iter().all(|&b| b == 0),
+        "the original is untouched"
+    );
+    // The same sectors the control changed (their time stamps differ when the
+    // two runs fall in different seconds), in the spare.
+    let changed = |now: &[u8], was: &[u8]| -> Vec<usize> {
+        (0..32)
+            .filter(|i| now[i * BS..(i + 1) * BS] != was[i * BS..(i + 1) * BS])
+            .collect()
+    };
+    let expected = changed(&plain[span.clone()], &image[span.clone()]);
+    assert!(!expected.is_empty());
+    assert_eq!(
+        changed(&after[spare.clone()], &moved[spare.clone()]),
+        expected
+    );
+    // And it reads back through the table.
+    let fs = mount(Arc::new(MemSource::new(after))).unwrap();
+    assert!(fs.lookup(fs.root(), "a.bin").unwrap().is_none());
+    let b = fs.lookup(fs.root(), "b.bin").unwrap().unwrap();
+    let src = fs.open(b, Stream::Data).unwrap();
+    let mut got = vec![0u8; usize::try_from(src.len()).unwrap()];
+    src.read_at(0, &mut got).unwrap();
+    assert_eq!(got, want);
+}
+
 /// The root moved: virtual block 1 is physical block 42 (sector 299), the
 /// original sector zeroed, a new VAT at sector 300. `tag` is the root's
 /// (and its embedded records') tag location.

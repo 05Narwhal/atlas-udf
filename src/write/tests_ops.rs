@@ -1076,7 +1076,7 @@ fn creating_many_files_with_data_is_not_quadratic() {
 /// extents as it can (each growth of the folder is a new extent: the data of
 /// the file made just before sits in the block next to the folder's end).
 /// Returns how many names that took on the volume.
-fn names_until_the_extents_are_full(image: &str) -> usize {
+pub(super) fn names_until_the_extents_are_full(image: &str) -> usize {
     use atlas_fs_core::fs::FileSystem;
     let volume = mount_writable(Arc::new(MemTarget::new(fixture(image)))).unwrap();
     let w = volume.writer().unwrap();
@@ -1107,7 +1107,12 @@ fn names_until_the_extents_are_full(image: &str) -> usize {
 #[test]
 fn a_folder_that_outgrows_its_extents_moves_to_one_run() {
     use atlas_fs_core::fs::FileSystem;
-    for image in ["hd201-512.img", "hd102-512.img", "hd201-2048.img"] {
+    for image in [
+        "hd201-512.img",
+        "hd102-512.img",
+        "hd201-2048.img",
+        "win201.img",
+    ] {
         let n = names_until_the_extents_are_full(image);
         let target = Arc::new(MemTarget::new(fixture(image)));
         let volume = mount_writable(target.clone()).unwrap();
@@ -1137,15 +1142,52 @@ fn a_folder_that_outgrows_its_extents_moves_to_one_run() {
         let (after, _) = volume.folder_extents_for_test(dir);
         assert!(after < room / 2, "{image}: {after} extents after the move");
         assert!(volume.check().unwrap().is_clean(), "{image}");
+        // On the same mounted volume, after the move: a name made before it
+        // is renamed, one made before it and one made after are removed (no
+        // position of the old place may be used).
+        let (renamed, gone_old, gone_new) = (3usize, n - 1, n + 7);
+        let node = volume
+            .lookup(dir, &format!("file {renamed:05}"))
+            .unwrap()
+            .unwrap();
+        w.rename(node, dir, "renamed after the move").unwrap();
+        for i in [gone_old, gone_new] {
+            let node = volume
+                .lookup(dir, &format!("file {i:05}"))
+                .unwrap()
+                .unwrap();
+            w.remove(node).unwrap();
+        }
+        assert!(
+            volume.check().unwrap().is_clean(),
+            "{image}: after rename and remove"
+        );
         volume.close().unwrap();
         // Every name reads back.
         let again = mount_writable(Arc::new(MemTarget::new(target.snapshot()))).unwrap();
         let again_dir = again.lookup(again.root(), "many").unwrap().unwrap();
+        let moved = again
+            .lookup(again_dir, "renamed after the move")
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.lookup(again_dir, "file 00003").unwrap(), None);
         for i in 0..n + 40 {
-            let node = again
-                .lookup(again_dir, &format!("file {i:05}"))
-                .unwrap()
-                .unwrap_or_else(|| panic!("{image}: name {i} is gone"));
+            if i == gone_old || i == gone_new {
+                assert_eq!(
+                    again.lookup(again_dir, &format!("file {i:05}")).unwrap(),
+                    None,
+                    "{image}: {i} was removed"
+                );
+                continue;
+            }
+            let node = if i == renamed {
+                moved
+            } else {
+                again
+                    .lookup(again_dir, &format!("file {i:05}"))
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{image}: name {i} is gone"))
+            };
             let s = again.open(node, atlas_fs_core::fs::Stream::Data).unwrap();
             let mut got = vec![0u8; 600];
             assert_eq!(s.len(), 600, "{image}: {i}");
@@ -1181,4 +1223,91 @@ fn cuts_of_the_move_of_a_full_folder() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The limit of an entry's descriptors follows the entry's own header (a file
+/// entry's 176 bytes, an extended entry's 216) and its extended attributes.
+#[test]
+fn an_entrys_descriptor_room_follows_its_own_header() {
+    use atlas_fs_core::fs::FileSystem;
+    let mut kinds = std::collections::HashSet::new();
+    for image in [
+        "hd201-512.img",
+        "hd102-512.img",
+        "win201.img",
+        "win250.img",
+        "win102.img",
+    ] {
+        let volume = mount_writable(Arc::new(MemTarget::new(fixture(image)))).unwrap();
+        let loc = crate::Loc::from_node(volume.root()).unwrap();
+        let sector = volume.fs.inner.read_at_loc(loc, 512).unwrap();
+        let tag = u16::from_le_bytes([sector[0], sector[1]]);
+        let header = match tag {
+            261 => 176,
+            266 => 216,
+            other => panic!("{image}: tag {other}"),
+        };
+        kinds.insert(header);
+        let ea_at = if header == 176 { 168 } else { 208 };
+        let ea = u32::from_le_bytes(sector[ea_at..ea_at + 4].try_into().unwrap()) as usize;
+        assert_eq!(
+            volume.max_ads_at(loc, false).unwrap(),
+            (512 - header - ea) / 8,
+            "{image}"
+        );
+        assert_eq!(
+            volume.max_ads_at(loc, true).unwrap(),
+            (512 - header - ea) / 16,
+            "{image}"
+        );
+    }
+    assert_eq!(kinds.len(), 2, "both entry kinds were seen");
+}
+
+/// An extended-entry volume whose metadata partition fills (Windows' 2.50
+/// image has little room there): the create that finds no room says so, the
+/// volume stays consistent and every earlier name still reads back.
+#[test]
+fn a_full_metadata_partition_is_refused_and_leaves_the_volume_clean() {
+    use atlas_fs_core::fs::FileSystem;
+    let target = Arc::new(MemTarget::new(fixture("win250.img")));
+    let volume = mount_writable(target.clone()).unwrap();
+    let w = volume.writer().unwrap();
+    let t = Default::default();
+    let dir = w.create_dir(volume.root(), "many", &t).unwrap();
+    let mut made = 0usize;
+    let err = loop {
+        let data = vec![(made % 251) as u8; 600];
+        match w.create_file(
+            dir,
+            &format!("file {made:05}"),
+            &mut data.as_slice(),
+            600,
+            &t,
+            &mut |_| std::ops::ControlFlow::Continue(()),
+        ) {
+            Ok(_) => made += 1,
+            Err(e) => break e,
+        }
+        assert!(made < 5000, "the volume never filled");
+    };
+    assert!(
+        matches!(err, atlas_fs_core::error::Error::NoSpace { .. }),
+        "{err}"
+    );
+    assert!(volume.check().unwrap().is_clean(), "after the refusal");
+    volume.close().unwrap();
+    let again = mount_writable(Arc::new(MemTarget::new(target.snapshot()))).unwrap();
+    assert!(again.check().unwrap().is_clean(), "after remount");
+    let dir = again.lookup(again.root(), "many").unwrap().unwrap();
+    for i in 0..made {
+        let node = again
+            .lookup(dir, &format!("file {i:05}"))
+            .unwrap()
+            .unwrap_or_else(|| panic!("name {i} is gone"));
+        let s = again.open(node, atlas_fs_core::fs::Stream::Data).unwrap();
+        let mut got = vec![0u8; 600];
+        atlas_fs_core::io::block::BlockSource::read_at(&*s, 0, &mut got).unwrap();
+        assert!(got.iter().all(|&b| b == (i % 251) as u8), "{i}");
+    }
 }
