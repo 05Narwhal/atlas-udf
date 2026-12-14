@@ -1422,6 +1422,19 @@ fn find_vat(inner: &Inner, under: u16, start: u64, end: u64) -> Result<Vat> {
             if !readable {
                 continue;
             }
+            // The sector where the VAT's ICB must be (the last one recorded): one that says
+            // "VAT file entry" in its file type (248) and carries its own block number as its
+            // tag location is a VAT whose tag checksum or identifier was damaged, not a sector
+            // that was never written. (A zero sector, padding, a directory or file data has
+            // neither.)
+            if block.saturating_add(1) == top
+                && buf.get(off.saturating_add(27)) == Some(&248)
+                && u32::try_from(block)
+                    .ok()
+                    .is_some_and(|b| le32(&buf, off.saturating_add(12)) == Some(b))
+            {
+                vat_like = true;
+            }
             let id = le16(&buf, off);
             if id != Some(TAG_FE) && id != Some(TAG_EFE) {
                 continue;

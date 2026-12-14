@@ -343,6 +343,20 @@ fn refusals_and_damage_is_not_unfinished() {
         .err()
         .unwrap();
     assert!(is_unfinished_disc(&e), "{e}");
+    // A VAT whose tag checksum byte, or whose identifier bytes, are damaged is damage too: the
+    // sector still says "VAT file entry" (type 248) at its own block number. It is not a sector
+    // that was never written.
+    for (what, bytes_at) in [("tag checksum", at + 4), ("identifier", at)] {
+        let mut bytes = flat(&blank.plan);
+        bytes[bytes_at] ^= 0xFF;
+        let e = mount_recorded(Arc::new(MemSource::new(bytes)), blank.plan.end_sector - 1)
+            .err()
+            .unwrap();
+        assert!(
+            !is_unfinished_disc(&e),
+            "{what} damage said unfinished: {e}"
+        );
+    }
 }
 
 /// New volumes for the outside checkers (the kernel, `udfinfo`): the blank
