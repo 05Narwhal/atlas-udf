@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
 //! A new UDF volume for a blank write-once disc (CD-R, DVD-R and DVD+R, BD-R).
