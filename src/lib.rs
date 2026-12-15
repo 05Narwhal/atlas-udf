@@ -1959,3 +1959,6 @@ pub use write::{
 mod tests;
 #[cfg(test)]
 mod tests_disc;
+
+mod capabilities;
+pub use capabilities::CAPABILITIES;

@@ -98,3 +98,32 @@ MPL-2.0 (see [LICENSE](LICENSE)). Releases before 26.1.1-a were published under 
 | [`atlas-bitlocker`](https://github.com/05Narwhal/atlas-bitlocker) | Read BitLocker encrypted volumes: FVE metadata, password and recovery-password unlock, AES-XTS and AES-CBC sector decryption |
 
 Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentation](https://disk-atlas.julianloy.com/docs)
+## Capabilities
+
+<!-- capabilities:udf -->
+**UDF** (filesystem)
+
+| Feature | Read | Write |
+|---|---|---|
+| Browse | generated images (`release:UDF (in place)`) | - |
+| Read data | generated images (`release:UDF (in place)`) | - |
+| Sparse files | implemented | - |
+| Symbolic links | implemented | - |
+| Write-once media (VAT) | generated images (`release:UDF VAT and sparable`) | - |
+| Sparable media | generated images (`release:UDF VAT and sparable`): CD-RW and DVD-RW | - |
+| Journal | n/a | n/a |
+| Compression | n/a | n/a |
+| Create | - | generated images (`release:UDF (in place)`): kernel mount, udfinfo and Windows chkdsk |
+| Rename and move | - | partial (`release:UDF (in place)`): a power cut during a rename or move can leave the file under both names |
+| Remove | - | generated images (`release:UDF (in place)`) |
+| Overwrite | - | generated images (`release:UDF (in place)`) |
+| Append to write-once media | - | generated images (`release:UDF VAT and sparable`): on an emulated drive; a real burner is a hand-check |
+| Check | - | generated images (`release:UDF (in place)`) |
+| Crash safety | - | partial (`release:UDF (in place)`, `release:UDF VAT and sparable`): replay is the documented first write; see the rename caveat |
+| Verify after write | - | not supported: built in Y5 A2 |
+| Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
+
+Limits and unsupported features:
+
+- In-place writing is for rewritable media and images; write-once volumes, strategy 4096 and a volume another system left open are read-only for it.
+<!-- /capabilities:udf -->
