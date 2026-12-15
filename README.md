@@ -120,7 +120,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Append to write-once media | - | generated images (`release:UDF VAT and sparable`): on an emulated drive; a real burner is a hand-check |
 | Check | - | generated images (`release:UDF (in place)`) |
 | Crash safety | - | partial (`release:UDF (in place)`, `release:UDF VAT and sparable`): replay is the documented first write; see the rename caveat |
-| Verify after write | - | not supported: built in Y5 A2 |
+| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
 | Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
 
 Limits and unsupported features:
