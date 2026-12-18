@@ -215,9 +215,9 @@ pub fn mount_append(
     ];
     let scan = Scan::run(inner, fs.root, &parts, &[]);
     if let Some(first) = scan.damage.first() {
-        return Err(Error::unsupported(format!(
-            "the volume is damaged: {first}"
-        )));
+        return Err(Error::ReadOnly {
+            reason: format!("the volume is damaged: {first}").into(),
+        });
     }
     let previous_vat = vat.icb;
     let holes: Vec<u32> = vat

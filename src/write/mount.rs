@@ -30,6 +30,21 @@ const MAX_REVISION: u16 = 0x0260;
 /// Most streams a system stream directory may name.
 const MAX_STREAMS: u32 = 64;
 
+/// A volume whose state forbids writing is `ReadOnly` (the rule of
+/// `atlas-fs-core`): the person can put it right with the disk check of the
+/// system that wrote it. What this writer does not build is `Unsupported`.
+fn forbidden(reason: impl Into<String>) -> Error {
+    Error::ReadOnly {
+        reason: reason.into().into(),
+    }
+}
+
+fn damaged_descriptor() -> Error {
+    forbidden(
+        "the UDF integrity descriptor is damaged: run the disk check of the system that wrote it first",
+    )
+}
+
 /// The integrity descriptor, as read.
 pub(super) struct Lvid {
     /// Volume offset.
@@ -58,9 +73,7 @@ impl Lvid {
         let mut raw = vec![0u8; usize::try_from(want).unwrap_or(0)];
         source.read_at(at, &mut raw)?;
         if verify_tag(&raw, Some(loc)) != Some(TAG_LVID) {
-            return Err(Error::unsupported(
-                "the UDF integrity descriptor is damaged",
-            ));
+            return Err(damaged_descriptor());
         }
         if le32(&raw, 32).unwrap_or(0) != 0 {
             return Err(Error::unsupported(
@@ -88,12 +101,10 @@ impl Lvid {
             .checked_mul(8)
             .and_then(|t| t.checked_add(80))
             .filter(|_| n <= 64)
-            .ok_or_else(|| Error::unsupported("the UDF integrity descriptor is damaged"))?;
+            .ok_or_else(damaged_descriptor)?;
         let total = iu.checked_add(l_iu).filter(|t| *t <= raw.len());
         let Some(total) = total else {
-            return Err(Error::unsupported(
-                "the UDF integrity descriptor is damaged",
-            ));
+            return Err(damaged_descriptor());
         };
         if l_iu < 46 {
             return Err(Error::unsupported(
@@ -133,6 +144,11 @@ impl Lvid {
         if let Some(dest) = self.raw.get_mut(at..at.saturating_add(bytes.len())) {
             dest.copy_from_slice(bytes);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn offset_for_test(&self) -> u64 {
+        self.at
     }
 
     #[cfg(test)]
@@ -310,11 +326,13 @@ fn metadata_maps(lvd: &[u8]) -> Vec<(usize, u32, u8)> {
 }
 
 /// Mounts `target` writable. Refuses, with the reason: write-once and
-/// sparable partitions, read-only or write-once media, strategy 4096,
-/// write-protect flags, a UDF newer than 2.60, a partition without a space
-/// bitmap or with a free-space table, a metadata mirror with a copy of its
-/// own, and a volume left open by another implementation. A volume left open
-/// by Disk Atlas is replayed and closed first.
+/// virtual (write-once) partitions, read-only or write-once media, strategy
+/// 4096, write-protect flags, a UDF newer than 2.60, a partition without a
+/// space bitmap or with a free-space table, a metadata mirror with a copy of
+/// its own, and a damaged integrity descriptor. A volume left open by another
+/// implementation, or one that is damaged, mounts and is refused at
+/// [`UdfWrite::write_check`] and at the first write, with [`Error::ReadOnly`].
+/// A volume left open by Disk Atlas is replayed and closed by the first write.
 pub fn mount_writable(target: Arc<dyn BlockTarget>) -> Result<UdfWrite> {
     mount_unreplayed(target)
 }
@@ -671,7 +689,7 @@ impl UdfWrite {
     fn vet(&self, state: &State) -> Result<Vetted> {
         let open = state.lvid.is_open();
         if open && !state.lvid.ours() {
-            return Err(Error::unsupported(
+            return Err(forbidden(
                 "the volume was not closed properly by the system that wrote it: run its disk check first",
             ));
         }
@@ -682,12 +700,12 @@ impl UdfWrite {
             )));
         }
         if let Some(first) = scan.damage.first() {
-            return Err(Error::unsupported(format!(
+            return Err(forbidden(format!(
                 "the volume is damaged: {first}: run the disk check of the system that wrote it first"
             )));
         }
         if !open && let Some((_, message)) = self.space_findings(state, &scan).first() {
-            return Err(Error::unsupported(format!(
+            return Err(forbidden(format!(
                 "the volume is not consistent: {message}: run the disk check of the system that wrote it first"
             )));
         }

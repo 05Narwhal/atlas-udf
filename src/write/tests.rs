@@ -5,7 +5,8 @@
 
 use std::sync::Arc;
 
-use atlas_fs_core::fs::FileSystemWrite;
+use atlas_fs_core::error::Error;
+use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NewTimes, NodeKind};
 use atlas_fs_core::io::block::MemTarget;
 
 use super::mount_writable;
@@ -126,15 +127,82 @@ fn a_volume_left_open_by_another_system_is_refused() {
     for name in IMAGES {
         let (target, _) = leave_damaged(name, false);
         // Unstamped: whoever wrote the volume last was not Disk Atlas.
-        let volume = mount_writable(target.clone()).unwrap();
-        let error = volume.write_check().err().map(|e| e.to_string());
-        let error = error.unwrap_or_default();
-        assert!(error.contains("not closed properly"), "{name}: {error}");
-        let error = replay(&volume)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
-        assert!(error.contains("not closed properly"), "{name}: {error}");
+        refused(&target, name, "not closed properly");
+    }
+}
+
+/// `write_check` and a write both refuse with `ReadOnly` (the state forbids
+/// writing, the format does not), and the volume keeps every byte.
+fn refused(target: &Arc<MemTarget>, name: &str, why: &str) {
+    let before = target.snapshot();
+    let volume = mount_writable(target.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let asked = volume.write_check().map(|_| ());
+    let written = volume.create_dir(volume.root(), "new", &NewTimes::default());
+    for result in [asked, written.map(|_| ())] {
+        let Err(Error::ReadOnly { reason }) = result else {
+            panic!("{name}: not refused as read-only: {result:?}");
+        };
+        assert!(reason.contains(why), "{name}: {reason}");
+    }
+    volume.close().unwrap();
+    assert!(target.snapshot() == before, "{name}: a refused write wrote");
+}
+
+#[test]
+fn a_volume_with_a_damaged_entry_or_bitmap_is_refused() {
+    for name in IMAGES {
+        // A block in use marked free.
+        let target = Arc::new(MemTarget::new(fixture(name)));
+        {
+            let volume = mount_writable(target.clone()).unwrap();
+            let mut state = volume.state();
+            let map = &mut state.maps[0];
+            let used = (0..map.bits()).rev().find(|b| !map.is_free(*b)).unwrap();
+            map.set(used, true);
+            map.flush(&*target).unwrap();
+        }
+        refused(&target, name, "run the disk check");
+
+        // A file entry whose descriptor does not verify.
+        let target = Arc::new(MemTarget::new(fixture(name)));
+        let at = {
+            let volume = mount_writable(target.clone()).unwrap();
+            let node = atlas_fs_core::testkit::ops::top_names(&volume)
+                .unwrap()
+                .iter()
+                .filter_map(|n| volume.lookup(volume.root(), n).unwrap())
+                .find(|n| volume.metadata(*n).unwrap().kind == NodeKind::File)
+                .unwrap();
+            let loc = crate::Loc::from_node(node).unwrap();
+            let inner = &volume.fs.inner;
+            inner.resolve(loc.part, loc.block, inner.bs).unwrap()[0].0
+        };
+        let mut bytes = target.snapshot();
+        bytes[usize::try_from(at).unwrap() + 4] ^= 0xFF;
+        refused(
+            &Arc::new(MemTarget::new(bytes)),
+            name,
+            "the volume is damaged",
+        );
+    }
+}
+
+#[test]
+fn a_damaged_integrity_descriptor_is_refused_at_the_mount() {
+    for name in IMAGES {
+        let target = Arc::new(MemTarget::new(fixture(name)));
+        let at = {
+            let volume = mount_writable(target.clone()).unwrap();
+            let state = volume.state();
+            state.lvid.offset_for_test()
+        };
+        let mut bytes = target.snapshot();
+        bytes[usize::try_from(at).unwrap() + 4] ^= 0xFF;
+        let result = mount_writable(Arc::new(MemTarget::new(bytes))).map(|_| ());
+        let Err(Error::ReadOnly { reason }) = result else {
+            panic!("{name}: not refused as read-only: {result:?}");
+        };
+        assert!(reason.contains("integrity descriptor"), "{name}: {reason}");
     }
 }
 
