@@ -10,21 +10,21 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
 name = "atlas-fat"
-version = "26.0.3-a"
+version = "26.1.1-a"
 dependencies = [
  "atlas-fs-core",
 ]
 
 [[package]]
 name = "atlas-fs-core"
-version = "26.0.3-a"
+version = "26.1.1-a"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "atlas-iso9660"
-version = "26.0.3-a"
+version = "26.1.1-a"
 dependencies = [
  "atlas-fat",
  "atlas-fs-core",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-udf"
-version = "26.0.3-a"
+version = "26.1.1-a"
 dependencies = [
  "atlas-fs-core",
  "atlas-iso9660",
