@@ -52,5 +52,6 @@ pub const CAPABILITIES: &[Capabilities] = &[
         .crate_name("atlas-udf")
         .limits(&[
         "In-place writing is for rewritable media and images; mastered (write-protected) discs, write-once volumes, strategy 4096, a revision above 2.60 and a volume that is damaged or that another system left open are read-only for it.",
+        "A power cut during a rename or move of a file can leave it under both names, with no data lost: either can be removed, and neither is renamed until one is.",
         ]),
 ];

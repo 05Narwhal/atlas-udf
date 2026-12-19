@@ -82,6 +82,11 @@ fn links_and_holes_the_kernel_wrote() {
     assert_eq!(read(up), b"../target.txt");
     let holes = read(find(volume.root(), "holes"));
     assert!(holes == std::fs::read(dir.join("holes.expect")).unwrap());
+    // What the kernel filled and unmounted is sound enough to write: the
+    // writer's refusals (two files on one block among them) do not fire.
+    let image = std::fs::read(dir.join("kernel.img")).unwrap();
+    let writable = super::mount_writable(Arc::new(MemTarget::new(image))).unwrap();
+    assert!(!writable.write_check().unwrap());
 }
 
 #[test]
