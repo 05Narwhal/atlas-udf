@@ -49,12 +49,15 @@ fn volumes() -> &'static [Volume] {
     V.get_or_init(|| {
         // The last two are sparable (CD-RW and DVD-RW packets): the writer
         // wraps them in a packet target itself.
-        let packed: [&[u8]; 5] = [
+        // The two before it are sparable as said above; the last is `hd102-512` left open by a cut
+        // rename, a file under two names: the first write replays it.
+        let packed: [&[u8]; 6] = [
             include_bytes!("../../fixtures/hd102-512.img.zst"),
             include_bytes!("../../fixtures/hd201-2048.img.zst"),
             include_bytes!("../../fixtures/win250.img.zst"),
             include_bytes!("../../fixtures/cdrw-empty.img.zst"),
             include_bytes!("../../fixtures/dvdrw-empty.img.zst"),
+            include_bytes!("../../fixtures/cut-rename.img.zst"),
         ];
         packed
             .iter()
@@ -277,6 +280,8 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
+    // A volume left open stays so until a write: make one before judging it.
+    let _ = w.create_dir(fs.root(), "replayed", &times);
     let report = w.check();
     let _ = w.close();
     if patches == 0 {

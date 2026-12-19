@@ -121,7 +121,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Journal | n/a | n/a |
 | Compression | n/a | n/a |
 | Create | - | real images (`release:UDF (in place)`): kernel mount, udfinfo and Windows chkdsk; rewritable media and images, written in place on UDF 1.02 and 2.01 (mkudffs) and 1.02 to 2.50 (Windows format, 2.50 with its metadata partition), and CD-RW and DVD-RW sparable volumes; 2.60 is accepted but no rewritable 2.60 volume has been made to try it; the mount for writing refuses, writing nothing: a write-protected volume (mastered discs), a write-once or read-only partition, ICB strategy 4096, a revision above 2.60, and a volume another system left open, damaged (two files on one block included) or not consistent |
-| Rename and move | - | real images (`release:UDF (in place)`): a power cut during a rename or move can leave both names until the next write, whose replay keeps one |
+| Rename and move | - | real images (`release:UDF (in place)`, `test:a_cut_file_rename_loses_one_name_and_never_the_file`): a power cut during a rename or move can leave both names until the next write, whose replay keeps one |
 | Remove | - | real images (`release:UDF (in place)`) |
 | Overwrite | - | real images (`release:UDF (in place)`) |
 | Append to write-once media | - | generated images (`release:UDF VAT and sparable`): VAT forms 1.50 and 2.00+; new volumes are UDF 2.01 on CD-R and DVD-R and 2.50 on BD-R; on an emulated drive, a real burner is a hand-check |

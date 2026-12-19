@@ -194,6 +194,9 @@ fn outside_cut_images() {
             };
             for &mode in modes {
                 let mut seen = 0usize;
+                // Cuts that left a file under two names before the replay: all
+                // of them are written, marked `-both`.
+                let mut doubles = 0usize;
                 let mut wanted = std::collections::BTreeSet::new();
                 let result = atlas_fs_core::testkit::run_crash_cuts(
                     mode,
@@ -206,13 +209,21 @@ fn outside_cut_images() {
                     },
                     &mut |after, bytes: &[u8]| {
                         seen += 1;
-                        // The first four, then every 7th, up to six per mode.
-                        if !(seen <= 4 || seen.is_multiple_of(7))
+                        let cut = mount_writable(Arc::new(MemTarget::new(bytes.to_vec())))
+                            .map_err(|e| e.to_string())?;
+                        let found = cut.check().map_err(|e| e.to_string())?;
+                        let both =
+                            format!("{:?}", found.problems).contains("says 1 names, 2 found");
+                        // And the first four, then every 7th, up to six per mode.
+                        if both {
+                            doubles += 1;
+                        } else if !(seen <= 4 || seen.is_multiple_of(7))
                             || wanted.len() >= if sparable { 3 } else { 6 }
                         {
                             return Ok(());
+                        } else {
+                            wanted.insert(after);
                         }
-                        wanted.insert(after);
                         let target = Arc::new(MemTarget::new(bytes.to_vec()));
                         let volume = mount_writable(target.clone()).map_err(|e| e.to_string())?;
                         {
@@ -236,7 +247,10 @@ fn outside_cut_images() {
                         let op_name = op.name.replace(|c: char| !c.is_ascii_alphanumeric(), "-");
                         ops::dump(
                             &dir,
-                            &format!("x4c-{name}-{op_name}-{tag}-{after}"),
+                            &format!(
+                                "x4c-{name}-{op_name}-{tag}-{after}{}",
+                                if both { "-both" } else { "" }
+                            ),
                             "udf",
                             &target.snapshot(),
                             &expect,
@@ -245,6 +259,12 @@ fn outside_cut_images() {
                         .map_err(|e| e.to_string())
                     },
                 );
+                if doubles == 0 && matches!(op.name, "rename-in-place" | "move-across-folders") {
+                    problems.push(format!(
+                        "{image} / {} / {mode:?}: no cut left both names",
+                        op.name
+                    ));
+                }
                 match result {
                     Ok(done) => problems.extend(
                         done.failures

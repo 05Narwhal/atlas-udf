@@ -940,6 +940,7 @@ fn a_cut_file_rename_loses_one_name_and_never_the_file() {
                         return Ok(());
                     }
                     both += 1;
+                    let first = both == 1;
                     // The volume left with the one name `left`, whole and clean.
                     let judge = |v: &super::UdfWrite, left: Option<(_, &str)>| {
                         let names = names_of_hello(v, node);
@@ -960,6 +961,37 @@ fn a_cut_file_rename_loses_one_name_and_never_the_file() {
                         }
                         Ok::<(), String>(())
                     };
+                    // A cut while that first write replays loses nothing either.
+                    for mode in [CutMode::Fail, CutMode::TearSector]
+                        .into_iter()
+                        .filter(|_| first)
+                    {
+                        let done = atlas_fs_core::testkit::run_crash_cuts(
+                            mode,
+                            &mut || bytes.to_vec(),
+                            &mut |target: Arc<dyn BlockTarget>| {
+                                let volume = mount_writable(target)?;
+                                volume.create_dir(volume.root(), "other", &times)?;
+                                volume.close()
+                            },
+                            &mut |replay, cut: &[u8]| {
+                                let volume = mount_writable(Arc::new(MemTarget::new(cut.to_vec())))
+                                    .map_err(|e| e.to_string())?;
+                                {
+                                    let mut guard = volume.state();
+                                    volume
+                                        .begin(&mut guard)
+                                        .map_err(|e| format!("replay {replay}: {e}"))?;
+                                }
+                                volume.finish_for_test();
+                                judge(&volume, None).map_err(|e| format!("replay {replay}: {e}"))
+                            },
+                        )
+                        .map_err(|e| format!("cut {after}: replay run: {e}"))?;
+                        if let Some(f) = done.failures.first() {
+                            return Err(format!("cut {after} {mode:?}: {}", f.message));
+                        }
+                    }
                     // Any other write first: one name stays.
                     let volume = open()?;
                     volume
@@ -1022,6 +1054,49 @@ fn a_cut_file_rename_loses_one_name_and_never_the_file() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Writes `fixtures/cut-rename.img.zst`, the `udf_write` fuzz target's volume
+/// left open with a file under two names: `cargo test --release --lib
+/// write_cut_rename_fixture -- --ignored`.
+#[test]
+#[ignore = "writes a fixture"]
+fn write_cut_rename_fixture() {
+    use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NodeKind};
+    use atlas_fs_core::io::block::BlockTarget;
+    use atlas_fs_core::testkit::CutMode;
+    let base = fixture("hd102-512.img");
+    let probe = mount_writable(Arc::new(MemTarget::new(base.clone()))).unwrap();
+    let root = probe.root();
+    let (node, _) = entries(&probe, root)
+        .into_iter()
+        .find(|(n, _)| {
+            probe.metadata(*n).is_ok_and(|m| m.kind == NodeKind::File)
+                && names_of_hello(&probe, *n).len() == 1
+        })
+        .expect("a file");
+    let mut kept = None;
+    atlas_fs_core::testkit::run_crash_cuts(
+        CutMode::Fail,
+        &mut || base.clone(),
+        &mut |target: Arc<dyn BlockTarget>| {
+            let volume = mount_writable(target)?;
+            volume.rename(node, volume.root(), "a")?;
+            volume.close()
+        },
+        &mut |_, bytes: &[u8]| {
+            let volume = mount_writable(Arc::new(MemTarget::new(bytes.to_vec())))
+                .map_err(|e| e.to_string())?;
+            if names_of_hello(&volume, node).len() == 2 {
+                kept.get_or_insert_with(|| bytes.to_vec());
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    let packed = zstd::encode_all(kept.expect("a cut with both names").as_slice(), 19).unwrap();
+    let path = format!("{}/fixtures/cut-rename.img.zst", env!("CARGO_MANIFEST_DIR"));
+    std::fs::write(path, packed).unwrap();
 }
 
 fn fixture_hello(image: &str, hello: atlas_fs_core::fs::NodeId) -> Vec<u8> {

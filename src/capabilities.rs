@@ -31,7 +31,7 @@ const UDF_WRITE: &[Cell] = &[
         .proof("release:UDF (in place)")
         .note("kernel mount, udfinfo and Windows chkdsk; rewritable media and images, written in place on UDF 1.02 and 2.01 (mkudffs) and 1.02 to 2.50 (Windows format, 2.50 with its metadata partition), and CD-RW and DVD-RW sparable volumes; 2.60 is accepted but no rewritable 2.60 volume has been made to try it; the mount for writing refuses, writing nothing: a write-protected volume (mastered discs), a write-once or read-only partition, ICB strategy 4096, a revision above 2.60, and a volume another system left open, damaged (two files on one block included) or not consistent"),
     Cell::new(F::Rename, L::RealImages)
-        .proof("release:UDF (in place)")
+        .proof("release:UDF (in place); test:a_cut_file_rename_loses_one_name_and_never_the_file")
         .note("a power cut during a rename or move can leave both names until the next write, whose replay keeps one"),
     Cell::new(F::Remove, L::RealImages).proof("release:UDF (in place)"),
     Cell::new(F::Overwrite, L::RealImages).proof("release:UDF (in place)"),
