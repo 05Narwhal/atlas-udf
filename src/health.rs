@@ -18,6 +18,9 @@ use atlas_fs_core::fs::{HealthFlag, VolumeHealth, WriteVerdict};
 use crate::write::{Lvid, LvidState};
 use crate::{RawMap, le16, le32};
 
+/// The newest UDF revision written.
+pub(crate) const MAX_REVISION: u16 = 0x0260;
+
 /// What the person is told for a damaged integrity descriptor.
 pub(crate) const DAMAGED_DESCRIPTOR: &str =
     "the UDF integrity descriptor is damaged: run the disk check of the system that wrote it first";
@@ -38,6 +41,56 @@ pub(crate) struct Refusal {
 /// writer (which would not know what to repair).
 pub(crate) fn left_open_by_another(open: bool, ours: bool) -> bool {
     open && !ours
+}
+
+/// What this writer does not build, from what mounting reads, in the order the mount checks it:
+/// a revision above 2.60, ICB strategy 4096, a partition without a descriptor or with an
+/// unallocated-space table, a freed-space structure, an integrity table or no space bitmap, a
+/// metadata partition without a bitmap. Not a state of the volume: the mount says `Unsupported`.
+/// (A sparable partition whose packets are not whole sectors of the target is known only with the
+/// target, and a write-once partition is `virtual_volume` in [`health`].)
+pub(crate) fn unsupported(
+    lvd: &[u8],
+    pds: &[Vec<u8>],
+    maps: &[RawMap],
+    root_strategy: u16,
+) -> Option<String> {
+    let revision = le16(lvd, 240).unwrap_or(0);
+    if revision > MAX_REVISION {
+        return Some(format!(
+            "UDF revision {:x}.{:02x} is newer than the 2.60 this writes",
+            revision >> 8,
+            revision & 0xFF
+        ));
+    }
+    if root_strategy != 4 {
+        return Some("UDF with ICB strategy 4096".into());
+    }
+    for map in maps {
+        let (RawMap::Physical(number) | RawMap::Sparable { part: number, .. }) = map else {
+            continue;
+        };
+        let Some(pd) = pds.iter().find(|pd| le16(pd, 22) == Some(*number)) else {
+            return Some("a partition without a descriptor".into());
+        };
+        let len = |at: usize| le32(pd, at).unwrap_or(0) & 0x3FFF_FFFF;
+        if len(56) != 0 {
+            return Some("a partition with an unallocated space table".into());
+        }
+        if len(72) != 0 || len(80) != 0 || len(88) != 0 {
+            return Some("a partition with a freed-space structure or an integrity table".into());
+        }
+        if len(64) == 0 {
+            return Some("a partition without a space bitmap".into());
+        }
+    }
+    if crate::write::metadata_maps(lvd)
+        .iter()
+        .any(|(_, bitmap_block, _)| *bitmap_block == u32::MAX)
+    {
+        return Some("a metadata partition without a space bitmap".into());
+    }
+    None
 }
 
 /// The first of the descriptors' own refusals, in the order the mount checks them: the logical
@@ -72,22 +125,20 @@ pub(crate) fn descriptor_refusal(lvd: &[u8], pds: &[Vec<u8>], maps: &[RawMap]) -
 }
 
 /// The health of a volume: `descriptor` from [`descriptor_refusal`], `lvid` from what the
-/// integrity descriptor said, `virtual_volume` when a partition is virtual (write-once media,
-/// which the in-place writer does not write).
-pub(crate) fn health(
-    descriptor: Option<Refusal>,
-    lvid: &LvidState,
-    virtual_volume: bool,
-) -> VolumeHealth {
-    if virtual_volume {
+/// integrity descriptor said, `unbuilt` when something this writer does not build is in the
+/// volume (a virtual partition, or what [`unsupported`] names).
+pub(crate) fn health(descriptor: Option<Refusal>, lvid: &LvidState, unbuilt: bool) -> VolumeHealth {
+    // What this writer does not build (a write-once partition, a newer revision, ...) is not a
+    // state: the verdict is that nothing is known, and the mount says `Unsupported`.
+    if unbuilt {
         return VolumeHealth::unknown();
     }
     if let Some(refusal) = descriptor {
         return VolumeHealth::refused(refusal.flag);
     }
     match lvid {
-        // The writer refuses a volume without one as unsupported: not a state.
-        LvidState::Missing => VolumeHealth::unknown(),
+        // The writer refuses these as unsupported: not a state.
+        LvidState::Missing | LvidState::Unsupported(_) => VolumeHealth::unknown(),
         LvidState::Damaged => VolumeHealth::refused(HealthFlag::ErrorsRecorded),
         LvidState::Found(found) => of_lvid(found),
     }

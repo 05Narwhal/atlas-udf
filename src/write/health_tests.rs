@@ -296,3 +296,58 @@ fn another_volume_has_another_id() {
         read_mount(&other).identity().unwrap().id
     );
 }
+
+#[test]
+fn what_the_writer_does_not_build_has_no_verdict_and_the_mount_says_unsupported() {
+    let base = fixture("hd201-2048.img");
+    type Case<'a> = (&'a str, u16, &'a dyn Fn(&mut [u8]), &'a str);
+    let cases: [Case<'_>; 3] = [
+        (
+            "a newer revision",
+            6,
+            &|d| d[240..242].copy_from_slice(&0x0300u16.to_le_bytes()),
+            "newer than the 2.60",
+        ),
+        (
+            "an unallocated space table",
+            5,
+            &|d| d[56..60].copy_from_slice(&8u32.to_le_bytes()),
+            "unallocated space table",
+        ),
+        (
+            "a freed-space structure",
+            5,
+            &|d| d[72..76].copy_from_slice(&8u32.to_le_bytes()),
+            "freed-space",
+        ),
+    ];
+    for (what, id, change, why) in cases {
+        let mut image = base.clone();
+        patch(&mut image, id, change);
+        assert_eq!(
+            read_mount(&image).health(),
+            VolumeHealth::unknown(),
+            "{what}"
+        );
+        let Err(Error::Unsupported(reason)) = write_mount(image).map(|_| ()) else {
+            panic!("{what}: not refused as unsupported");
+        };
+        assert!(reason.contains(why), "{what}: {reason}");
+    }
+    // An integrity descriptor that wants a newer writer.
+    let target = Arc::new(MemTarget::new(fixture("hd201-2048.img")));
+    {
+        let volume = mount_writable(target.clone()).unwrap();
+        let mut state = volume.state();
+        state.lvid.set_min_write_for_test(0x0300);
+        state.lvid.write(&*target).unwrap();
+    }
+    assert_eq!(
+        read_mount(&target.snapshot()).health(),
+        VolumeHealth::unknown()
+    );
+    let Err(Error::Unsupported(reason)) = mount_writable(target).map(|_| ()) else {
+        panic!("not refused as unsupported");
+    };
+    assert!(reason.contains("newer than the 2.60"), "{reason}");
+}

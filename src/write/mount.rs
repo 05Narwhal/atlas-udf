@@ -27,8 +27,6 @@ use crate::{
 
 /// The identifier stamped into the integrity descriptor.
 const IMPL_ID: &[u8] = b"*Disk Atlas";
-/// The newest UDF revision written.
-const MAX_REVISION: u16 = 0x0260;
 /// Most streams a system stream directory may name.
 const MAX_STREAMS: u32 = 64;
 
@@ -51,6 +49,8 @@ pub(crate) enum LvidState {
     Missing,
     /// It does not hold together: a wrong tag, or counts that do not fit.
     Damaged,
+    /// This writer does not build it (the reason).
+    Unsupported(String),
     /// Read.
     Found(Lvid),
 }
@@ -71,57 +71,14 @@ pub(crate) struct Lvid {
 
 impl Lvid {
     fn read(source: &dyn BlockSource, lvd: &[u8], ss: u64) -> Result<Self> {
-        let len = u64::from(le32(lvd, 432).unwrap_or(0));
-        let loc = le32(lvd, 436).unwrap_or(0);
-        if len == 0 {
-            return Err(Error::unsupported(
+        match Self::peek(source, lvd, ss)? {
+            LvidState::Missing => Err(Error::unsupported(
                 "a UDF volume without an integrity descriptor",
-            ));
+            )),
+            LvidState::Damaged => Err(damaged_descriptor()),
+            LvidState::Unsupported(why) => Err(Error::unsupported(why)),
+            LvidState::Found(lvid) => Ok(lvid),
         }
-        let at = u64::from(loc).saturating_mul(ss);
-        let want = len.min(4096).min(source.len().saturating_sub(at));
-        let mut raw = vec![0u8; usize::try_from(want).unwrap_or(0)];
-        source.read_at(at, &mut raw)?;
-        if verify_tag(&raw, Some(loc)) != Some(TAG_LVID) {
-            return Err(damaged_descriptor());
-        }
-        if le32(&raw, 32).unwrap_or(0) != 0 {
-            return Err(Error::unsupported(
-                "a UDF volume with a chain of integrity descriptors",
-            ));
-        }
-        // The prevailing descriptor is the last in its extent: a second one
-        // after this one means this is not it.
-        if len > ss {
-            let next_loc = loc.saturating_add(1);
-            let mut head = vec![0u8; usize::try_from(ss.min(4096)).unwrap_or(2048)];
-            let next_at = at.saturating_add(ss);
-            if next_at.saturating_add(head.len() as u64) <= source.len()
-                && source.read_at(next_at, &mut head).is_ok()
-                && verify_tag(&head, Some(next_loc)) == Some(TAG_LVID)
-            {
-                return Err(Error::unsupported(
-                    "a UDF volume with a chain of integrity descriptors",
-                ));
-            }
-        }
-        let lvid = Self::frame(raw, at, loc).ok_or_else(damaged_descriptor)?;
-        if le32(&lvid.raw, 76).unwrap_or(0) < 46 {
-            return Err(Error::unsupported(
-                "the UDF integrity descriptor has no room for an implementation identifier",
-            ));
-        }
-        let (raw, iu) = (&lvid.raw, lvid.iu);
-        // The minimum revision a writer must know (implementation use +42).
-        let min_write = le16(raw, iu.saturating_add(42)).unwrap_or(0);
-        if min_write > MAX_REVISION {
-            return Err(Error::unsupported(format!(
-                "a volume that needs a UDF writer of revision {:x}.{:02x}, newer than the 2.60 this writes",
-                min_write >> 8,
-                min_write & 0xFF
-            )));
-        }
-        Ok(lvid)
     }
 
     /// The descriptor cut to its size, or `None` when its counts do not fit in what was read: a
@@ -144,9 +101,10 @@ impl Lvid {
         })
     }
 
-    /// What the integrity descriptor says, from one read and none of the refusals of
-    /// [`Lvid::read`] that are about what this writer builds (a chain of descriptors, a newer
-    /// revision): those are `Unsupported` at the mount, not a state of the volume.
+    /// What the integrity descriptor says, as the write mount reads it (one decision, so that
+    /// `health` and the mount cannot differ): a chain of descriptors, no room for an
+    /// implementation identifier or a revision newer than 2.60 are `Unsupported` (this writer does
+    /// not build them), a tag or counts that do not hold together are `Damaged`.
     pub(crate) fn peek(source: &dyn BlockSource, lvd: &[u8], ss: u64) -> Result<LvidState> {
         let len = u64::from(le32(lvd, 432).unwrap_or(0));
         let loc = le32(lvd, 436).unwrap_or(0);
@@ -160,7 +118,42 @@ impl Lvid {
         if verify_tag(&raw, Some(loc)) != Some(TAG_LVID) {
             return Ok(LvidState::Damaged);
         }
-        Ok(Self::frame(raw, at, loc).map_or(LvidState::Damaged, LvidState::Found))
+        let chain =
+            || LvidState::Unsupported("a UDF volume with a chain of integrity descriptors".into());
+        if le32(&raw, 32).unwrap_or(0) != 0 {
+            return Ok(chain());
+        }
+        // The prevailing descriptor is the last in its extent: a second one
+        // after this one means this is not it.
+        if len > ss {
+            let next_loc = loc.saturating_add(1);
+            let mut head = vec![0u8; usize::try_from(ss.min(4096)).unwrap_or(2048)];
+            let next_at = at.saturating_add(ss);
+            if next_at.saturating_add(head.len() as u64) <= source.len()
+                && source.read_at(next_at, &mut head).is_ok()
+                && verify_tag(&head, Some(next_loc)) == Some(TAG_LVID)
+            {
+                return Ok(chain());
+            }
+        }
+        let Some(lvid) = Self::frame(raw, at, loc) else {
+            return Ok(LvidState::Damaged);
+        };
+        if le32(&lvid.raw, 76).unwrap_or(0) < 46 {
+            return Ok(LvidState::Unsupported(
+                "the UDF integrity descriptor has no room for an implementation identifier".into(),
+            ));
+        }
+        // The minimum revision a writer must know (implementation use +42).
+        let min_write = le16(&lvid.raw, lvid.iu.saturating_add(42)).unwrap_or(0);
+        if min_write > health::MAX_REVISION {
+            return Ok(LvidState::Unsupported(format!(
+                "a volume that needs a UDF writer of revision {:x}.{:02x}, newer than the 2.60 this writes",
+                min_write >> 8,
+                min_write & 0xFF
+            )));
+        }
+        Ok(LvidState::Found(lvid))
     }
 
     /// What the volume's change marker is made of.
@@ -345,7 +338,7 @@ struct Vetted {
 
 /// What the logical volume descriptor says about the metadata partition
 /// maps: (map index, bitmap file block, flags).
-fn metadata_maps(lvd: &[u8]) -> Vec<(usize, u32, u8)> {
+pub(crate) fn metadata_maps(lvd: &[u8]) -> Vec<(usize, u32, u8)> {
     let count = usize::try_from(le32(lvd, 268).unwrap_or(0))
         .unwrap_or(0)
         .min(64);
@@ -429,22 +422,16 @@ fn mount_inner(target: Arc<dyn BlockTarget>, packets: bool) -> Result<UdfWrite> 
     let tss = usize::try_from(target.sector_size())
         .unwrap_or(512)
         .max(512);
-    let revision = lvd.get(240..242).and_then(|b| le16(b, 0)).unwrap_or(0);
-    if revision > MAX_REVISION {
-        return Err(Error::unsupported(format!(
-            "UDF revision {:x}.{:02x} is newer than the 2.60 this writes",
-            revision >> 8,
-            revision & 0xFF
-        )));
-    }
     let raw_maps = parse_maps(&lvd)?;
+    // What this writer does not build, decided where `health` decides it.
+    let root_strategy = fs.inner.entry(fs.root)?.strategy;
+    if let Some(why) = health::unsupported(&lvd, &pds, &raw_maps, root_strategy) {
+        return Err(Error::unsupported(why));
+    }
     if let Some(refusal) = health::descriptor_refusal(&lvd, &pds, &raw_maps) {
         return Err(forbidden(refusal.reason));
     }
     let inner = &fs.inner;
-    if inner.entry(fs.root)?.strategy != 4 {
-        return Err(Error::unsupported("UDF with ICB strategy 4096"));
-    }
     let bs = inner.bs;
     let mut maps = Vec::new();
     let mut fixed: Vec<(u16, u32, u64)> = Vec::new();
@@ -458,20 +445,8 @@ fn mount_inner(target: Arc<dyn BlockTarget>, packets: bool) -> Result<UdfWrite> 
             .find(|pd| le16(pd, 22) == Some(*number))
             .ok_or_else(|| Error::unsupported("a partition without a descriptor"))?;
         let len = |at: usize| le32(pd, at).unwrap_or(0) & 0x3FFF_FFFF;
-        if len(56) != 0 {
-            return Err(Error::unsupported(
-                "a partition with an unallocated space table",
-            ));
-        }
-        if len(72) != 0 || len(80) != 0 || len(88) != 0 {
-            return Err(Error::unsupported(
-                "a partition with a freed-space structure or an integrity table",
-            ));
-        }
+        // The partition's tables and bitmap were vetted by `health::unsupported`.
         let (blen, bpos) = (u64::from(len(64)), le32(pd, 68).unwrap_or(0));
-        if blen == 0 {
-            return Err(Error::unsupported("a partition without a space bitmap"));
-        }
         let pieces = inner.resolve(part, bpos, blen)?;
         maps.push(SpaceBitmap::load(&*source, part, Some(bpos), &pieces, tss)?);
         fixed.push((part, bpos, blen.div_ceil(bs)));

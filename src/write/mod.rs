@@ -38,7 +38,7 @@ mod scan;
 mod tag;
 mod vat;
 
-pub(crate) use mount::{Lvid, LvidState};
+pub(crate) use mount::{Lvid, LvidState, metadata_maps};
 
 pub use mount::{UdfWrite, mount_writable};
 pub use new_volume::{BlankMedia, BlankVolume, NewVolume, new_volume};

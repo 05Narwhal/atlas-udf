@@ -384,7 +384,6 @@ struct Vat {
     /// Virtual block to block of the physical partition (`u32::MAX`: none).
     table: Vec<u32>,
     /// The block of the VAT's file entry in the physical partition.
-    #[allow(dead_code)]
     icb: u32,
     /// UDF 1.50 form (entries, then an identifier and the previous VAT).
     #[allow(dead_code)]
@@ -1717,12 +1716,9 @@ fn mount_with(source: Arc<dyn BlockSource>, last_recorded: Option<u64>) -> Resul
     let pds: Vec<Vec<u8>> = vds.raw_parts.into_iter().map(|(_, pd)| pd).collect();
     // A descriptor that cannot be read does not stop the volume being read: it is damaged.
     let lvid = write::Lvid::peek(&*source, &lvd, ss).unwrap_or(write::LvidState::Damaged);
-    let virtual_volume = raw.iter().any(|m| matches!(m, RawMap::Virtual { .. }));
-    let health = health::health(
-        health::descriptor_refusal(&lvd, &pds, &raw),
-        &lvid,
-        virtual_volume,
-    );
+    let unbuilt = raw.iter().any(|m| matches!(m, RawMap::Virtual { .. }))
+        || health::unsupported(&lvd, &pds, &raw, root_entry.strategy).is_some();
+    let health = health::health(health::descriptor_refusal(&lvd, &pds, &raw), &lvid, unbuilt);
     let mark = match &lvid {
         write::LvidState::Found(found) => Some(found.mark()),
         _ => None,
@@ -1749,7 +1745,7 @@ impl Udf {
     /// The volume's identity with `mark` as its change marker (the write mount's own, live): `id`
     /// from the volume set identifier, the logical volume identifier and the block size, which
     /// last as long as the volume; `change` from the integrity descriptor's recording time, next
-    /// unique ID and counts (and, on a write-once disc, the virtual allocation table's length).
+    /// unique ID and counts (and, on a write-once disc, the virtual allocation table's length and where its entry is).
     /// Best effort: a writer that changes the disc without recording that in its integrity
     /// descriptor is not seen. `None` for a volume with no readable integrity descriptor.
     pub(crate) fn identity_with(&self, mark: Option<Mark>) -> Option<VolumeIdentity> {
@@ -1766,7 +1762,9 @@ impl Udf {
         change.write(&mark.folders.to_le_bytes());
         for map in &self.inner.maps {
             if let PartMap::Virtual { vat, .. } = map {
+                // Every append writes the VAT again, in a new place.
                 change.write(&u64::try_from(vat.table.len()).unwrap_or(0).to_le_bytes());
+                change.write(&vat.icb.to_le_bytes());
             }
         }
         Some(VolumeIdentity {
