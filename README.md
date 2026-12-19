@@ -115,15 +115,15 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Read data | real images (`release:UDF (in place)`, `test:discs_other_tools_wrote`) | - |
 | Sparse files | real images (`test:links_and_holes_the_kernel_wrote`) | - |
 | Symbolic links | real images (`test:links_and_holes_the_kernel_wrote`) | - |
-| Write-once media (VAT) | real images (`release:UDF VAT and sparable`): UDF 1.50 to 2.60 | - |
-| Sparable media | real images (`release:UDF VAT and sparable`): CD-RW and DVD-RW | - |
+| Write-once media (VAT) | generated images (`release:UDF VAT and sparable`): UDF 1.50 to 2.60 | - |
+| Sparable media | generated images (`release:UDF VAT and sparable`): CD-RW and DVD-RW | - |
 | Journal | n/a | n/a |
 | Compression | n/a | n/a |
-| Create | - | real images (`release:UDF (in place)`): kernel mount, udfinfo and Windows chkdsk; rewritable media and images, written in place on UDF 1.02 and 2.01 (mkudffs) and 1.02 to 2.50 (Windows format, 2.50 with its metadata partition), and CD-RW and DVD-RW sparable volumes; 2.60 is accepted but no rewritable 2.60 volume has been made to try it; the mount for writing refuses, writing nothing: a write-protected volume (mastered discs), a write-once or read-only partition, ICB strategy 4096, a revision above 2.60, and a volume another system left open, damaged or not consistent |
+| Create | - | real images (`release:UDF (in place)`): kernel mount, udfinfo and Windows chkdsk; rewritable media and images, written in place on UDF 1.02 and 2.01 (mkudffs) and 1.02 to 2.50 (Windows format, 2.50 with its metadata partition), and CD-RW and DVD-RW sparable volumes; 2.60 is accepted but no rewritable 2.60 volume has been made to try it; the mount for writing refuses, writing nothing: a write-protected volume (mastered discs), a write-once or read-only partition, ICB strategy 4096, a revision above 2.60, and a volume another system left open, damaged (two files on one block included) or not consistent |
 | Rename and move | - | partial (`release:UDF (in place)`): a power cut during a rename or move can leave the file under both names |
 | Remove | - | real images (`release:UDF (in place)`) |
 | Overwrite | - | real images (`release:UDF (in place)`) |
-| Append to write-once media | - | real images (`release:UDF VAT and sparable`): VAT forms 1.50 and 2.00+; new volumes are UDF 2.01 on CD-R and DVD-R and 2.50 on BD-R; on an emulated drive, a real burner is a hand-check |
+| Append to write-once media | - | generated images (`release:UDF VAT and sparable`): VAT forms 1.50 and 2.00+; new volumes are UDF 2.01 on CD-R and DVD-R and 2.50 on BD-R; on an emulated drive, a real burner is a hand-check |
 | Check | - | real images (`release:UDF (in place)`) |
 | Crash safety | - | partial (`release:UDF (in place)`, `release:UDF VAT and sparable`): replay is the documented first write; see the rename caveat |
 | Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |

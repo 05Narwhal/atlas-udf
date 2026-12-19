@@ -346,35 +346,6 @@ pub fn check_append(source: Arc<dyn BlockSource>, last_recorded: u64) -> Result<
             break;
         }
     }
-    // No two files share a data block.
-    let mut owned = super::scan::Marks::new(&[(under, parts[1].1)]);
-    for loc in &scan.file_entries {
-        let Ok(entry) = inner.entry(*loc) else {
-            continue;
-        };
-        let Ok((list, _)) = super::scan::extents(inner, &entry) else {
-            continue;
-        };
-        for (part, block, extent_len) in list {
-            if part != under {
-                continue;
-            }
-            for i in 0..extent_len.div_ceil(bs) {
-                let at = u32::try_from(u64::from(block).saturating_add(i)).unwrap_or(u32::MAX);
-                if owned.is_marked(under, at) {
-                    report.add(
-                        ProblemKind::Damage,
-                        format!(
-                            "data block {at} belongs to two files (one is the entry at block {})",
-                            loc.block
-                        ),
-                    );
-                    break;
-                }
-                owned.mark(under, at, 1);
-            }
-        }
-    }
     // The header's counts, and the unique IDs.
     if vat.header.len() >= VAT_HEADER {
         let files = crate::le32(&vat.header, 136).unwrap_or(0);

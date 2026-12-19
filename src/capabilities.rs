@@ -16,10 +16,10 @@ const UDF_READ: &[Cell] = &[
     Cell::new(F::SparseFiles, L::RealImages)
         .proof("test:links_and_holes_the_kernel_wrote"),
     Cell::new(F::SymLinks, L::RealImages).proof("test:links_and_holes_the_kernel_wrote"),
-    Cell::new(F::Other("Write-once media (VAT)"), L::RealImages)
+    Cell::new(F::Other("Write-once media (VAT)"), L::GeneratedImages)
         .proof("release:UDF VAT and sparable")
         .note("UDF 1.50 to 2.60"),
-    Cell::new(F::Other("Sparable media"), L::RealImages)
+    Cell::new(F::Other("Sparable media"), L::GeneratedImages)
         .proof("release:UDF VAT and sparable")
         .note("CD-RW and DVD-RW"),
     Cell::new(F::Journal, L::NotApplicable),
@@ -29,13 +29,13 @@ const UDF_READ: &[Cell] = &[
 const UDF_WRITE: &[Cell] = &[
     Cell::new(F::Create, L::RealImages)
         .proof("release:UDF (in place)")
-        .note("kernel mount, udfinfo and Windows chkdsk; rewritable media and images, written in place on UDF 1.02 and 2.01 (mkudffs) and 1.02 to 2.50 (Windows format, 2.50 with its metadata partition), and CD-RW and DVD-RW sparable volumes; 2.60 is accepted but no rewritable 2.60 volume has been made to try it; the mount for writing refuses, writing nothing: a write-protected volume (mastered discs), a write-once or read-only partition, ICB strategy 4096, a revision above 2.60, and a volume another system left open, damaged or not consistent"),
+        .note("kernel mount, udfinfo and Windows chkdsk; rewritable media and images, written in place on UDF 1.02 and 2.01 (mkudffs) and 1.02 to 2.50 (Windows format, 2.50 with its metadata partition), and CD-RW and DVD-RW sparable volumes; 2.60 is accepted but no rewritable 2.60 volume has been made to try it; the mount for writing refuses, writing nothing: a write-protected volume (mastered discs), a write-once or read-only partition, ICB strategy 4096, a revision above 2.60, and a volume another system left open, damaged (two files on one block included) or not consistent"),
     Cell::new(F::Rename, L::Partial)
         .proof("release:UDF (in place)")
         .note("a power cut during a rename or move can leave the file under both names"),
     Cell::new(F::Remove, L::RealImages).proof("release:UDF (in place)"),
     Cell::new(F::Overwrite, L::RealImages).proof("release:UDF (in place)"),
-    Cell::new(F::Other("Append to write-once media"), L::RealImages)
+    Cell::new(F::Other("Append to write-once media"), L::GeneratedImages)
         .proof("release:UDF VAT and sparable")
         .note("VAT forms 1.50 and 2.00+; new volumes are UDF 2.01 on CD-R and DVD-R and 2.50 on BD-R; on an emulated drive, a real burner is a hand-check"),
     Cell::new(F::Check, L::RealImages).proof("release:UDF (in place)"),

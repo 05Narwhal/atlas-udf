@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Changed:** a volume that is unclosed or damaged is refused for writing with `Error::ReadOnly` (it was `Error::Unsupported`), at `write_check` and at the first write: a volume another system left open, a damaged integrity descriptor or file entry, a bitmap or free-space finding, on in-place and write-once (VAT) volumes. Nothing is written to it.
+- **Fixed:** a volume where two files share a block (and the space bitmap agrees) was accepted for writing, in place and on write-once discs, though `check_append` reported it. Removing or overwriting one of the two would have freed the other's blocks. Both mounts for writing now refuse it (`Error::ReadOnly`), and `check` reports it.
 - Capabilities: what the reader and writer have been tried on (Windows, `mkudffs`, IMAPI2, `genisoimage` and kernel-written images); no code change to the reader.
 
 ## 26.1.1-a

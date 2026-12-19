@@ -59,6 +59,23 @@ impl Marks {
         ok
     }
 
+    /// Marks `count` blocks from `block` for one owner; the first block that
+    /// already had one, if any. Stops there and at the partition's end, so a
+    /// whole walk costs no more than the partition and its extents.
+    pub(super) fn claim(&mut self, part: u16, block: u32, count: u64) -> Option<u32> {
+        let (_, bytes, bits) = self.sets.iter_mut().find(|s| s.0 == part)?;
+        let last = u64::from(block).saturating_add(count).min(u64::from(*bits));
+        for b in u64::from(block)..last {
+            let byte = bytes.get_mut(usize::try_from(b / 8).ok()?)?;
+            let bit = 1u8 << (b % 8);
+            if *byte & bit != 0 {
+                return u32::try_from(b).ok();
+            }
+            *byte |= bit;
+        }
+        None
+    }
+
     pub(super) fn is_marked(&self, part: u16, block: u32) -> bool {
         self.sets
             .iter()
@@ -72,6 +89,14 @@ impl Marks {
             })
             .unwrap_or(false)
     }
+}
+
+/// The damage of a block with two owners; `loc` is the one met second.
+fn shared(block: u32, loc: Loc) -> String {
+    format!(
+        "block {block} belongs to two files (one is the entry at block {})",
+        loc.block
+    )
 }
 
 /// What the walk found.
@@ -186,7 +211,11 @@ impl Scan {
             unsure: None,
             checked: 0,
         };
+        // Who owns each block: a second owner means writing one of the two
+        // would ruin the other.
+        let mut owned = Marks::new(parts);
         for &(p, b, n) in fixed {
+            owned.claim(p, b, n);
             if !scan.marks.mark(p, b, n) {
                 scan.damage.push(format!(
                     "a volume structure lies outside its partition (block {b})"
@@ -237,10 +266,16 @@ impl Scan {
                 scan.file_entries.push(loc);
             }
             scan.marks.mark(loc.part, loc.block, 1);
+            if let Some(at) = owned.claim(loc.part, loc.block, 1) {
+                scan.damage.push(shared(at, loc));
+            }
             match extents(inner, &entry) {
                 Ok((list, aeds)) => {
                     for (p, b, len) in list {
                         let blocks = len.div_ceil(bs.max(1));
+                        if let Some(at) = owned.claim(p, b, blocks) {
+                            scan.damage.push(shared(at, loc));
+                        }
                         if !scan.marks.mark(p, b, blocks) {
                             scan.damage.push(format!(
                                 "the entry at block {} has an extent outside its partition",
@@ -249,6 +284,9 @@ impl Scan {
                         }
                     }
                     for a in aeds {
+                        if let Some(at) = owned.claim(a.part, a.block, 1) {
+                            scan.damage.push(shared(at, loc));
+                        }
                         scan.marks.mark(a.part, a.block, 1);
                     }
                 }

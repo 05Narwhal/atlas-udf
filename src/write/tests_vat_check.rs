@@ -345,4 +345,11 @@ fn two_files_on_one_data_block_fail() {
         found.iter().any(|m| m.contains("belongs to two files")),
         "{found:?}"
     );
+    // A damaged disc is not appended to: the state forbids it, not the format.
+    let end = bad.len() as u64 / 2048;
+    let result = mount_append(Arc::new(MemSource::new(bad)), last, last + 1, end).map(|_| ());
+    let Err(atlas_fs_core::error::Error::ReadOnly { reason }) = result else {
+        panic!("not refused as read-only: {result:?}");
+    };
+    assert!(reason.contains("damaged"), "{reason}");
 }

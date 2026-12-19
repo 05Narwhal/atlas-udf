@@ -187,6 +187,71 @@ fn a_volume_with_a_damaged_entry_or_bitmap_is_refused() {
     }
 }
 
+/// Two files on one block with the bitmap right about it (what a writer that
+/// handed out a block in use leaves): writing either would ruin the other.
+#[test]
+fn a_volume_with_two_files_on_one_block_is_refused() {
+    use atlas_fs_core::testkit::ops::{Data, Op, Step};
+    for name in IMAGES {
+        let target = Arc::new(MemTarget::new(fixture(name)));
+        let (entry_at, block_number, shared) = {
+            let volume = mount_writable(target.clone()).unwrap();
+            let data = |seed| Data { len: 5000, seed };
+            Op {
+                name: "cross",
+                setup: vec![],
+                steps: vec![
+                    Step::Create("first".into(), data(1)),
+                    Step::Create("second".into(), data(2)),
+                ],
+                heavy: false,
+            }
+            .run(&volume)
+            .unwrap();
+            let inner = &volume.fs.inner;
+            let of = |file| {
+                let node = volume.lookup(volume.root(), file).unwrap().unwrap();
+                let loc = crate::Loc::from_node(node).unwrap();
+                let entry = inner.entry(loc).unwrap();
+                let (list, _) = super::scan::extents(inner, &entry).unwrap();
+                (loc, list[0])
+            };
+            let (_, (part, shared, _)) = of("first");
+            let (second, (_, own, len)) = of("second");
+            // The second file's blocks are free once nothing names them.
+            let mut state = volume.state();
+            let map = state.maps.iter_mut().find(|m| m.part == part);
+            let map = map.unwrap_or_else(|| panic!("{name}: no bitmap"));
+            for i in 0..len.div_ceil(inner.bs) {
+                map.set(own + u32::try_from(i).unwrap(), true);
+            }
+            map.flush(&*target).unwrap();
+            let at = inner.resolve(second.part, second.block, inner.bs).unwrap()[0].0;
+            (at, second.block, (own, shared))
+        };
+        let mut bytes = target.snapshot();
+        let at = usize::try_from(entry_at).unwrap();
+        let entry = &mut bytes[at..at + 512];
+        let word = |e: &[u8], o: usize| u32::from_le_bytes(e[o..o + 4].try_into().unwrap());
+        let (head, ea_at) = if entry[0..2] == 266u16.to_le_bytes() {
+            (216, 208)
+        } else {
+            (176, 168)
+        };
+        let start = head + word(entry, ea_at) as usize;
+        let end = start + word(entry, ea_at + 4) as usize;
+        let (own, shared) = shared;
+        assert_eq!(word(entry, start + 4), own, "{name}");
+        entry[start + 4..start + 8].copy_from_slice(&shared.to_le_bytes());
+        super::tag::seal(&mut entry[..end], block_number);
+        refused(
+            &Arc::new(MemTarget::new(bytes)),
+            name,
+            "belongs to two files",
+        );
+    }
+}
+
 #[test]
 fn a_damaged_integrity_descriptor_is_refused_at_the_mount() {
     for name in IMAGES {
