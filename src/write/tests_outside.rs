@@ -129,8 +129,8 @@ fn outside_images() {
 /// repairs and closes), for the outside checkers: per volume and operation
 /// kind a few cut points in each cut mode, written as
 /// `x4c-<volume>-<operation>-<mode>-<after>.img` with an `expect.json` of
-/// what the replayed volume holds (before, after, or a rename's both names;
-/// only what our own reader shows after we asserted it is one of those).
+/// what the replayed volume holds (before or after; only what our own reader
+/// shows after we asserted it is one of those).
 /// `create-large` is cut in `Fail` mode on the Windows 2.50 volume only.
 /// Run: `cargo test --release --lib outside_cut_images -- --ignored`.
 #[test]
@@ -227,14 +227,10 @@ fn outside_cut_images() {
                         let expect = if op.name == "many-files" {
                             ops::Tree::default()
                         } else {
-                            let before = op.before();
-                            let after_tree = op.after();
-                            let mut both = before.clone();
-                            both.0.extend(after_tree.0.clone());
-                            [before, after_tree, both]
+                            [op.before(), op.after()]
                                 .into_iter()
                                 .find(|t| ops::verify(&volume, t, true, &ignore).is_empty())
-                                .ok_or_else(|| "neither before, after nor both names".to_owned())?
+                                .ok_or_else(|| "neither before nor after".to_owned())?
                         };
                         let tag = format!("{mode:?}").to_lowercase();
                         let op_name = op.name.replace(|c: char| !c.is_ascii_alphanumeric(), "-");

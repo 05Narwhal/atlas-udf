@@ -238,7 +238,7 @@ fn not_found(node: NodeId) -> Error {
 }
 
 /// OSTA compressed Unicode: the first byte says how many bits a character has.
-fn osta(bytes: &[u8]) -> String {
+pub(crate) fn osta(bytes: &[u8]) -> String {
     let Some((&mode, rest)) = bytes.split_first() else {
         return String::new();
     };

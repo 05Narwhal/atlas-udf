@@ -1520,6 +1520,7 @@ impl UdfWrite {
         let mut guard = self.state();
         let state = &mut *guard;
         self.begin(state)?;
+        state.dropped.remove(&loc);
         let entry = self.fs.inner.entry(loc)?;
         if loc == self.fs.root {
             return Err(Error::unsupported("the root folder cannot be removed"));
@@ -1631,6 +1632,91 @@ impl UdfWrite {
         self.target.flush()
     }
 
+    /// A cut rename or move of a file leaves it under both names with its
+    /// stored link count still 1 (this writer never gives a file a second
+    /// name, and refuses to write a closed volume whose counts do not add
+    /// up). One name stays: the first walked (the old one, when both are in
+    /// one folder), unless that is the name about to be removed.
+    pub(super) fn drop_second_file_names(
+        &self,
+        state: &mut State,
+        scan: &mut super::scan::Scan,
+    ) -> Result<()> {
+        let doubles: Vec<(Loc, Vec<Loc>)> = scan
+            .file_names
+            .iter()
+            .filter(|(file, _)| scan.links.get(file).is_some_and(|&(stored, _)| stored == 1))
+            .map(|(file, folders)| (*file, folders.clone()))
+            .collect();
+        for (file, mut folders) in doubles {
+            let mut seen = Vec::new();
+            folders.retain(|f| {
+                let new = !seen.contains(f);
+                seen.push(*f);
+                new
+            });
+            // (folder, position, length, name) of every live name.
+            let mut names = Vec::new();
+            for folder in folders {
+                let entry = self.fs.inner.entry(folder)?;
+                let (data, records) = self.folder_records(&entry)?;
+                for &(pos, total, flags, target) in &records {
+                    if target == file && flags & 0x08 == 0 {
+                        names.push((folder, pos, total, Self::record_name(&data, pos)));
+                    }
+                }
+            }
+            let doomed = |folder: Loc, name: &str| {
+                state
+                    .doomed
+                    .as_ref()
+                    .is_some_and(|(f, n)| *f == folder && n == name)
+            };
+            let Some(keep) = names
+                .iter()
+                .position(|(folder, _, _, name)| !doomed(*folder, name))
+                .or_else(|| (!names.is_empty()).then_some(0))
+            else {
+                continue;
+            };
+            for (i, (folder, pos, total, name)) in names.iter().enumerate() {
+                if i == keep {
+                    scan.parents.insert(file, *folder);
+                    continue;
+                }
+                // Read again: a rewrite of an embedded folder changes it.
+                let entry = self.fs.inner.entry(*folder)?;
+                let (data, _) = self.folder_records(&entry)?;
+                let mut rec = data
+                    .get(*pos..pos.saturating_add(*total))
+                    .ok_or_else(|| Error::unsupported("a name record"))?
+                    .to_vec();
+                let at_loc = le32(&rec, 12).unwrap_or(0);
+                if let Some(f) = rec.get_mut(18) {
+                    *f |= 0x04;
+                }
+                tag::seal(&mut rec, at_loc);
+                self.replace_record(*folder, &entry, *pos, &rec, None)?;
+                if doomed(*folder, name) || !state.dropped.contains_key(&file) {
+                    state.dropped.insert(file, (*folder, name.clone()));
+                }
+                if let Some((_, found)) = scan.links.get_mut(&file) {
+                    *found = found.saturating_sub(1);
+                }
+                scan.files = scan.files.saturating_sub(1);
+            }
+        }
+        self.target.flush()
+    }
+
+    /// The name in the record at `pos` of a folder's data.
+    fn record_name(data: &[u8], pos: usize) -> String {
+        let l_iu = usize::from(le16(data, pos.saturating_add(36)).unwrap_or(0));
+        let at = pos.saturating_add(38).saturating_add(l_iu);
+        let l_fi = usize::from(data.get(pos.saturating_add(19)).copied().unwrap_or(0));
+        crate::osta(data.get(at..at.saturating_add(l_fi)).unwrap_or(&[]))
+    }
+
     fn remove_name_body(&self, parent: NodeId, name: &str) -> Result<()> {
         let from = self.folder_loc(parent)?;
         let node = self
@@ -1642,9 +1728,25 @@ impl UdfWrite {
         let mut guard = self.state();
         let state = &mut *guard;
         // The link count is read after `begin`: a cut rename leaves a file
-        // under two names with its stored count still 1, which the replay
-        // in `begin` puts right.
-        self.begin(state)?;
+        // under two names with its stored count still 1, of which the replay
+        // in `begin` takes one away, never `name` if it can help it.
+        state.doomed = Some((from, name.to_owned()));
+        let begun = self.begin(state);
+        state.doomed = None;
+        begun?;
+        // Without this, removing the name the replay already dropped (or the
+        // one it kept, chosen from a listing that showed both) would remove
+        // the file: the lookup above and the check below match other names.
+        if let Some((folder, gone)) = state.dropped.remove(&loc) {
+            self.finish(state)?;
+            return if folder == from && gone == name {
+                Ok(())
+            } else {
+                Err(Error::unsupported(
+                    "a rename cut short left this file with two names and one has been taken away: open the folder again before removing it",
+                ))
+            };
+        }
         let entry = self.fs.inner.entry(loc)?;
         if entry.kind == NodeKind::Directory || entry.links <= 1 {
             drop(guard);
@@ -1717,8 +1819,7 @@ impl UdfWrite {
     /// Rename and move. The new name is written first (the commit), a moved
     /// folder's `..` is pointed at its new parent, then the old name is marked
     /// deleted. A cut between the first and the last leaves the item under
-    /// both names (a link count one too low), which the replay at the next
-    /// write counts and puts right.
+    /// both names, of which the replay at the next write keeps one.
     fn rename_body(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
         let loc =
             Loc::from_node(node).ok_or_else(|| Error::unsupported("a node of another volume"))?;
@@ -1730,6 +1831,7 @@ impl UdfWrite {
         if loc == self.fs.root {
             return Err(Error::unsupported("the root folder cannot be renamed"));
         }
+        state.dropped.remove(&loc);
         self.require_live(state, to)?;
         let inner = &self.fs.inner;
         let entry = inner.entry(loc)?;

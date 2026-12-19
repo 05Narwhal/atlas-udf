@@ -118,6 +118,10 @@ pub(super) struct Scan {
     /// order walked (a folder has one name; a second one is what a cut
     /// move leaves).
     pub dir_names: HashMap<Loc, Vec<Loc>>,
+    /// The folders that hold the names of an entry that is not a folder and
+    /// has more than one, in the order walked (one that holds two is listed
+    /// twice).
+    pub file_names: HashMap<Loc, Vec<Loc>>,
     /// Where each folder's own `..` points.
     pub dotdot: HashMap<Loc, Loc>,
     /// Damage found while walking, one line each.
@@ -206,6 +210,7 @@ impl Scan {
             links: HashMap::new(),
             parents: HashMap::new(),
             dir_names: HashMap::new(),
+            file_names: HashMap::new(),
             dotdot: HashMap::new(),
             damage: Vec::new(),
             unsure: None,
@@ -368,9 +373,14 @@ impl Scan {
             let found = &mut self.links.entry(target).or_insert((0, 0)).1;
             *found = found.saturating_add(1);
             if flags & 0x08 == 0 {
-                self.parents.insert(target, folder);
+                let before = self.parents.insert(target, folder);
                 if flags & 0x02 != 0 {
                     self.dir_names.entry(target).or_default().push(folder);
+                } else if let Some(first) = before {
+                    self.file_names
+                        .entry(target)
+                        .or_insert_with(|| vec![first])
+                        .push(folder);
                 }
             } else {
                 self.dotdot.insert(folder, target);

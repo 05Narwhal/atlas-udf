@@ -125,19 +125,9 @@ fn judge(op: &Op, ignore: &[String], image: &[u8]) -> Result<(), String> {
     }
     let before = ops::verify(&volume, &op.before(), true, ignore);
     let after = ops::verify(&volume, &op.after(), true, ignore);
-    // A cut between the new name and the deletion of the old one leaves a
-    // rename's item under both names: the documented outcome.
-    let mut both = op.before();
-    both.0.extend(op.after().0);
-    if !before.is_empty()
-        && !after.is_empty()
-        && (op.name == "move-folder"
-            || !op
-                .steps
-                .iter()
-                .any(|s| format!("{s:?}").starts_with("Rename"))
-            || !ops::verify(&volume, &both, true, ignore).is_empty())
-    {
+    // A cut rename leaves both names until the replay drops one: the tree is
+    // the old or the new one like after any other cut.
+    if !before.is_empty() && !after.is_empty() {
         return Err(format!("neither before ({before:?}) nor after ({after:?})"));
     }
     Ok(())
@@ -886,19 +876,29 @@ fn overwrite_keeps_the_dates_it_is_given() {
     }
 }
 
-/// A cut rename can leave a file under both names with its stored link
-/// count still 1 (the replay that counts them runs on the first write). The
-/// UDF note tells the person to delete the name they do not want: that
-/// `remove_name`, as the first write after the cut, must remove only that
-/// name and keep the file whole under the other.
+/// A cut rename or move can leave a file under both names with its stored
+/// link count still 1. The first write replays and keeps one. When that write
+/// is a `remove_name` of one of the two, exactly that one goes; when the replay
+/// ran earlier, removing either never removes the file by surprise.
 #[test]
-fn remove_name_first_after_a_cut_rename_keeps_the_other_name() {
+fn a_cut_file_rename_loses_one_name_and_never_the_file() {
     use atlas_fs_core::fs::{FileSystem, FileSystemWrite, NodeKind, Stream};
     use atlas_fs_core::io::block::BlockTarget;
     use atlas_fs_core::testkit::CutMode;
+    let times = atlas_fs_core::fs::NewTimes::default();
     let mut failures = Vec::new();
     for image in ["hd102-512.img", "hd201-2048.img", "win250.img"] {
-        let base = fixture(image);
+        // A second folder to move into (`names_of_hello` looks in `docs`).
+        let target = Arc::new(MemTarget::new(fixture(image)));
+        {
+            let volume = mount_writable(target.clone()).unwrap();
+            let root = volume.root();
+            if volume.lookup(root, "docs").unwrap().is_none() {
+                volume.create_dir(root, "docs", &times).unwrap();
+            }
+            volume.close().unwrap();
+        }
+        let base = target.snapshot();
         let probe = mount_writable(Arc::new(MemTarget::new(base.clone()))).unwrap();
         let root = probe.root();
         let (node, old) = entries(&probe, root)
@@ -911,6 +911,7 @@ fn remove_name_first_after_a_cut_rename_keeps_the_other_name() {
                     && names_of_hello(&probe, *n).len() == 1
             })
             .expect("a file with one name");
+        let docs = probe.lookup(root, "docs").unwrap().expect("docs");
         let read = |v: &super::UdfWrite| -> Vec<u8> {
             let s = v.open(node, Stream::Data).unwrap();
             let mut b = vec![0u8; usize::try_from(s.len()).unwrap()];
@@ -919,51 +920,105 @@ fn remove_name_first_after_a_cut_rename_keeps_the_other_name() {
         };
         let want = read(&probe);
         drop(probe);
-        let mut both = 0;
-        let result = atlas_fs_core::testkit::run_crash_cuts(
-            CutMode::Fail,
-            &mut || base.clone(),
-            &mut |target: Arc<dyn BlockTarget>| {
-                let volume = mount_writable(target)?;
-                let result = volume.rename(node, volume.root(), "renamed.bin");
-                let closed = volume.close();
-                result.and(closed)
-            },
-            &mut |after, bytes: &[u8]| {
-                let target = Arc::new(MemTarget::new(bytes.to_vec()));
-                let volume = mount_writable(target).map_err(|e| e.to_string())?;
-                let root = volume.root();
-                let has = |name: &str| volume.lookup(root, name).ok().flatten() == Some(node);
-                if !(has(&old) && has("renamed.bin")) {
-                    return Ok(());
-                }
-                both += 1;
-                volume
-                    .remove_name(root, &old)
-                    .map_err(|e| format!("remove_name after cut {after}: {e}"))?;
-                let report = volume.check().map_err(|e| e.to_string())?;
-                if !report.is_clean() {
-                    return Err(format!("check: {:?}", report.problems));
-                }
-                if has(&old) || !has("renamed.bin") {
-                    return Err("the wrong name went".into());
-                }
-                if read(&volume) != want {
-                    return Err("the file's bytes changed".into());
-                }
-                Ok(())
-            },
-        );
-        match result {
-            Ok(done) => failures.extend(
-                done.failures
-                    .iter()
-                    .map(|f| format!("{image}: {} (after {})", f.message, f.after)),
-            ),
-            Err(e) => failures.push(format!("{image}: uncut run failed: {e}")),
-        }
-        if both == 0 {
-            failures.push(format!("{image}: no cut left both names"));
+        for (to, new) in [(root, "renamed.bin"), (docs, "moved.bin")] {
+            let mut both = 0;
+            let result = atlas_fs_core::testkit::run_crash_cuts(
+                CutMode::Fail,
+                &mut || base.clone(),
+                &mut |target: Arc<dyn BlockTarget>| {
+                    let volume = mount_writable(target)?;
+                    let result = volume.rename(node, to, new);
+                    let closed = volume.close();
+                    result.and(closed)
+                },
+                &mut |after, bytes: &[u8]| {
+                    let open = || {
+                        mount_writable(Arc::new(MemTarget::new(bytes.to_vec())))
+                            .map_err(|e| e.to_string())
+                    };
+                    if names_of_hello(&open()?, node).len() != 2 {
+                        return Ok(());
+                    }
+                    both += 1;
+                    // The volume left with the one name `left`, whole and clean.
+                    let judge = |v: &super::UdfWrite, left: Option<(_, &str)>| {
+                        let names = names_of_hello(v, node);
+                        let as_wanted = match (&names[..], left) {
+                            ([(f, n)], Some(left)) => (*f, n.as_str()) == left,
+                            ([_], None) => true,
+                            _ => false,
+                        };
+                        if !as_wanted {
+                            return Err(format!("cut {after}: names {names:?}"));
+                        }
+                        let report = v.check().map_err(|e| e.to_string())?;
+                        if !report.is_clean() {
+                            return Err(format!("cut {after}: {:?}", report.problems));
+                        }
+                        if read(v) != want {
+                            return Err(format!("cut {after}: the file's bytes changed"));
+                        }
+                        Ok::<(), String>(())
+                    };
+                    // Any other write first: one name stays.
+                    let volume = open()?;
+                    volume
+                        .create_dir(volume.root(), "other", &times)
+                        .map_err(|e| format!("cut {after}: create: {e}"))?;
+                    judge(&volume, None)?;
+                    // Removing a name from a listing made before that: the
+                    // dropped one is gone already; the kept one is refused
+                    // once, and then removed as any file.
+                    let kept = names_of_hello(&volume, node)[0].clone();
+                    let gone = if kept == (root, old.clone()) {
+                        (to, new.to_owned())
+                    } else {
+                        (root, old.clone())
+                    };
+                    let stale = open()?;
+                    stale
+                        .create_dir(stale.root(), "other", &times)
+                        .map_err(|e| e.to_string())?;
+                    if stale.remove_name(kept.0, &kept.1).is_ok() {
+                        return Err(format!("cut {after}: the last name went unasked"));
+                    }
+                    judge(&stale, Some((kept.0, kept.1.as_str())))?;
+                    stale
+                        .remove_name(kept.0, &kept.1)
+                        .map_err(|e| format!("cut {after}: asked again: {e}"))?;
+                    if !names_of_hello(&stale, node).is_empty() {
+                        return Err(format!("cut {after}: asked again, still there"));
+                    }
+                    if volume.remove_name(gone.0, &gone.1).is_ok() {
+                        return Err(format!("cut {after}: removed a name that was gone"));
+                    }
+                    judge(&volume, Some((kept.0, kept.1.as_str())))?;
+                    // Removing one of the two as the first write: that one
+                    // goes, the other stays.
+                    for (doomed, survivor) in [
+                        ((root, old.as_str()), (to, new)),
+                        ((to, new), (root, old.as_str())),
+                    ] {
+                        let volume = open()?;
+                        volume
+                            .remove_name(doomed.0, doomed.1)
+                            .map_err(|e| format!("cut {after}: remove {}: {e}", doomed.1))?;
+                        judge(&volume, Some(survivor))?;
+                    }
+                    Ok(())
+                },
+            );
+            match result {
+                Ok(done) => failures.extend(
+                    done.failures
+                        .iter()
+                        .map(|f| format!("{image}/{new}: {} (after {})", f.message, f.after)),
+                ),
+                Err(e) => failures.push(format!("{image}/{new}: uncut run failed: {e}")),
+            }
+            if both == 0 {
+                failures.push(format!("{image}/{new}: no cut left both names"));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

@@ -318,6 +318,12 @@ pub(super) struct State {
     /// makes the folder compact early or late). Removes and renames add to it,
     /// the first growth of a folder fills it, a compaction sets it to 0.
     pub(super) deleted: std::collections::HashMap<Loc, u64>,
+    /// The name a `remove_name` is about to delete, by folder: a replay that
+    /// has to drop one of a file's two names drops this one.
+    pub(super) doomed: Option<(Loc, String)>,
+    /// Per file, the name (by folder) the replay dropped and no operation has
+    /// taken notice of yet.
+    pub(super) dropped: std::collections::HashMap<Loc, (Loc, String)>,
 }
 
 /// A UDF volume mounted writable.
@@ -590,6 +596,8 @@ fn mount_inner(target: Arc<dyn BlockTarget>, packets: bool) -> Result<UdfWrite> 
         parents: std::collections::HashMap::new(),
         names: std::collections::HashMap::new(),
         deleted: std::collections::HashMap::new(),
+        doomed: None,
+        dropped: std::collections::HashMap::new(),
     };
     Ok(UdfWrite {
         fs,
@@ -728,8 +736,9 @@ impl UdfWrite {
         self.vet(&state).map(|v| v.repair)
     }
 
-    /// Repairs a volume Disk Atlas left open: frees what nothing refers to and
-    /// puts link counts right. The walk `scan` found nothing it cannot explain.
+    /// Repairs a volume Disk Atlas left open: frees what nothing refers to,
+    /// takes away the second name a cut rename or move left and puts link
+    /// counts right. The walk `scan` found nothing it cannot explain.
     fn repair(&self, state: &mut State, scan: &mut Scan) -> Result<()> {
         for m in &mut state.maps {
             for block in 0..m.bits() {
@@ -743,6 +752,7 @@ impl UdfWrite {
         }
         self.target.flush()?;
         self.drop_second_folder_names(scan)?;
+        self.drop_second_file_names(state, scan)?;
         for (loc, (stored, found)) in &scan.links {
             if u32::from(*stored) != *found {
                 self.set_link_count(*loc, u16::try_from(*found).unwrap_or(u16::MAX))?;
