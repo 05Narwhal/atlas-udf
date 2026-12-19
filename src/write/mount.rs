@@ -8,16 +8,18 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use atlas_fs_core::capability::Capabilities;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
     CheckReport, DirStream, Extent, FileSystem, FileSystemWrite, Metadata, NewTimes, NodeId,
-    ProblemKind, Stream, VolumeInfo, WriteSupport,
+    ProblemKind, Stream, VolumeHealth, VolumeIdentity, VolumeInfo, VolumeUuid, WriteSupport,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 
 use super::bitmap::{Host, SpaceBitmap};
 use super::scan::{Scan, extents};
 use super::tag;
+use crate::health;
 use crate::{
     AdForm, Facts, Loc, PartMap, RawMap, TAG_FSD, TAG_LVID, Udf, Walker, le16, le32, le64,
     mount_with, parse_maps, verify_tag,
@@ -40,13 +42,21 @@ fn forbidden(reason: impl Into<String>) -> Error {
 }
 
 fn damaged_descriptor() -> Error {
-    forbidden(
-        "the UDF integrity descriptor is damaged: run the disk check of the system that wrote it first",
-    )
+    forbidden(health::DAMAGED_DESCRIPTOR)
+}
+
+/// What the integrity descriptor says about the volume ([`Lvid::peek`]).
+pub(crate) enum LvidState {
+    /// The logical volume descriptor names none.
+    Missing,
+    /// It does not hold together: a wrong tag, or counts that do not fit.
+    Damaged,
+    /// Read.
+    Found(Lvid),
 }
 
 /// The integrity descriptor, as read.
-pub(super) struct Lvid {
+pub(crate) struct Lvid {
     /// Volume offset.
     at: u64,
     /// Sector number: the tag location.
@@ -95,25 +105,15 @@ impl Lvid {
                 ));
             }
         }
-        let n = usize::try_from(le32(&raw, 72).unwrap_or(0)).unwrap_or(usize::MAX);
-        let l_iu = usize::try_from(le32(&raw, 76).unwrap_or(0)).unwrap_or(usize::MAX);
-        let iu = n
-            .checked_mul(8)
-            .and_then(|t| t.checked_add(80))
-            .filter(|_| n <= 64)
-            .ok_or_else(damaged_descriptor)?;
-        let total = iu.checked_add(l_iu).filter(|t| *t <= raw.len());
-        let Some(total) = total else {
-            return Err(damaged_descriptor());
-        };
-        if l_iu < 46 {
+        let lvid = Self::frame(raw, at, loc).ok_or_else(damaged_descriptor)?;
+        if le32(&lvid.raw, 76).unwrap_or(0) < 46 {
             return Err(Error::unsupported(
                 "the UDF integrity descriptor has no room for an implementation identifier",
             ));
         }
-        raw.truncate(total);
+        let (raw, iu) = (&lvid.raw, lvid.iu);
         // The minimum revision a writer must know (implementation use +42).
-        let min_write = le16(&raw, iu.saturating_add(42)).unwrap_or(0);
+        let min_write = le16(raw, iu.saturating_add(42)).unwrap_or(0);
         if min_write > MAX_REVISION {
             return Err(Error::unsupported(format!(
                 "a volume that needs a UDF writer of revision {:x}.{:02x}, newer than the 2.60 this writes",
@@ -121,7 +121,21 @@ impl Lvid {
                 min_write & 0xFF
             )));
         }
-        Ok(Self {
+        Ok(lvid)
+    }
+
+    /// The descriptor cut to its size, or `None` when its counts do not fit in what was read: a
+    /// damaged descriptor.
+    fn frame(mut raw: Vec<u8>, at: u64, loc: u32) -> Option<Self> {
+        let n = usize::try_from(le32(&raw, 72).unwrap_or(0)).unwrap_or(usize::MAX);
+        let l_iu = usize::try_from(le32(&raw, 76).unwrap_or(0)).unwrap_or(usize::MAX);
+        let iu = n
+            .checked_mul(8)
+            .and_then(|t| t.checked_add(80))
+            .filter(|_| n <= 64)?;
+        let total = iu.checked_add(l_iu).filter(|t| *t <= raw.len())?;
+        raw.truncate(total);
+        Some(Self {
             at,
             loc,
             raw,
@@ -130,11 +144,44 @@ impl Lvid {
         })
     }
 
-    pub(super) fn is_open(&self) -> bool {
+    /// What the integrity descriptor says, from one read and none of the refusals of
+    /// [`Lvid::read`] that are about what this writer builds (a chain of descriptors, a newer
+    /// revision): those are `Unsupported` at the mount, not a state of the volume.
+    pub(crate) fn peek(source: &dyn BlockSource, lvd: &[u8], ss: u64) -> Result<LvidState> {
+        let len = u64::from(le32(lvd, 432).unwrap_or(0));
+        let loc = le32(lvd, 436).unwrap_or(0);
+        if len == 0 {
+            return Ok(LvidState::Missing);
+        }
+        let at = u64::from(loc).saturating_mul(ss);
+        let want = len.min(4096).min(source.len().saturating_sub(at));
+        let mut raw = vec![0u8; usize::try_from(want).unwrap_or(0)];
+        source.read_at(at, &mut raw)?;
+        if verify_tag(&raw, Some(loc)) != Some(TAG_LVID) {
+            return Ok(LvidState::Damaged);
+        }
+        Ok(Self::frame(raw, at, loc).map_or(LvidState::Damaged, LvidState::Found))
+    }
+
+    /// What the volume's change marker is made of.
+    pub(crate) fn mark(&self) -> crate::Mark {
+        let mut time = [0u8; 12];
+        for (slot, byte) in time.iter_mut().zip(self.raw.get(16..28).unwrap_or(&[])) {
+            *slot = *byte;
+        }
+        crate::Mark {
+            time,
+            unique: self.unique(),
+            files: self.files(),
+            folders: self.folders(),
+        }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
         le32(&self.raw, 28) == Some(0)
     }
 
-    fn ours(&self) -> bool {
+    pub(crate) fn ours(&self) -> bool {
         self.raw
             .get(self.iu.saturating_add(1)..self.iu.saturating_add(IMPL_ID.len().saturating_add(1)))
             == Some(IMPL_ID)
@@ -390,10 +437,9 @@ fn mount_inner(target: Arc<dyn BlockTarget>, packets: bool) -> Result<UdfWrite> 
             revision & 0xFF
         )));
     }
-    if lvd.get(242).copied().unwrap_or(0) & 3 != 0 {
-        return Err(Error::ReadOnly {
-            reason: "the volume is marked write-protected".into(),
-        });
+    let raw_maps = parse_maps(&lvd)?;
+    if let Some(refusal) = health::descriptor_refusal(&lvd, &pds, &raw_maps) {
+        return Err(forbidden(refusal.reason));
     }
     let inner = &fs.inner;
     if inner.entry(fs.root)?.strategy != 4 {
@@ -402,7 +448,6 @@ fn mount_inner(target: Arc<dyn BlockTarget>, packets: bool) -> Result<UdfWrite> 
     let bs = inner.bs;
     let mut maps = Vec::new();
     let mut fixed: Vec<(u16, u32, u64)> = Vec::new();
-    let raw_maps = parse_maps(&lvd)?;
     for (index, map) in raw_maps.iter().enumerate() {
         let part = u16::try_from(index).map_err(|_| Error::unsupported("partition maps"))?;
         let (RawMap::Physical(number) | RawMap::Sparable { part: number, .. }) = map else {
@@ -412,16 +457,6 @@ fn mount_inner(target: Arc<dyn BlockTarget>, packets: bool) -> Result<UdfWrite> 
             .iter()
             .find(|pd| le16(pd, 22) == Some(*number))
             .ok_or_else(|| Error::unsupported("a partition without a descriptor"))?;
-        let access = le32(pd, 184).unwrap_or(0);
-        if access != 3 && access != 4 {
-            return Err(Error::ReadOnly {
-                reason: match access {
-                    1 => "the partition is read-only media".into(),
-                    2 => "the partition is write-once media".into(),
-                    _ => "the partition's access type is not rewritable".into(),
-                },
-            });
-        }
         let len = |at: usize| le32(pd, at).unwrap_or(0) & 0x3FFF_FFFF;
         if len(56) != 0 {
             return Err(Error::unsupported(
@@ -688,10 +723,8 @@ impl UdfWrite {
     /// Reads only.
     fn vet(&self, state: &State) -> Result<Vetted> {
         let open = state.lvid.is_open();
-        if open && !state.lvid.ours() {
-            return Err(forbidden(
-                "the volume was not closed properly by the system that wrote it: run its disk check first",
-            ));
+        if health::left_open_by_another(open, state.lvid.ours()) {
+            return Err(forbidden(health::FOREIGN_OPEN));
         }
         let scan = self.scan(state);
         if let Some(why) = &scan.unsure {
@@ -857,6 +890,33 @@ impl UdfWrite {
 }
 
 impl FileSystem for UdfWrite {
+    fn identity(&self) -> Option<VolumeIdentity> {
+        // The counts are the session's live ones, as the descriptor will say them at `close`.
+        let st = self.state();
+        let mut mark = st.lvid.mark();
+        mark.unique = st.unique;
+        mark.files = st.files;
+        mark.folders = st.folders;
+        self.fs.identity_with(Some(mark))
+    }
+    fn volume_uuid(&self) -> Option<VolumeUuid> {
+        self.fs.volume_uuid()
+    }
+    fn link_count(&self, node: NodeId) -> Result<Option<u32>> {
+        self.fs.link_count(node)
+    }
+    fn health(&self) -> VolumeHealth {
+        let st = self.state();
+        if st.opened {
+            // Opened by this session: the volume is the writer's now.
+            VolumeHealth::clean()
+        } else {
+            health::of_lvid(&st.lvid)
+        }
+    }
+    fn capabilities(&self) -> Option<&'static Capabilities> {
+        self.fs.capabilities()
+    }
     fn info(&self) -> VolumeInfo {
         self.fs.info()
     }

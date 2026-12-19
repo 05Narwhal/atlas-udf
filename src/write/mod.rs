@@ -38,11 +38,15 @@ mod scan;
 mod tag;
 mod vat;
 
+pub(crate) use mount::{Lvid, LvidState};
+
 pub use mount::{UdfWrite, mount_writable};
 pub use new_volume::{BlankMedia, BlankVolume, NewVolume, new_volume};
 pub use plan::{AppendPlan, Chunk, PlanItem};
 pub use vat::{UdfAppend, check_append, mount_append};
 
+#[cfg(test)]
+mod health_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

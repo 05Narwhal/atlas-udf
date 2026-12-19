@@ -81,10 +81,12 @@ use std::sync::Arc;
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
     DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileSystem, Metadata, NodeId,
-    NodeKind, Owner, Stream, Timestamp, VolumeInfo,
+    NodeKind, Owner, Stream, Timestamp, VolumeHealth, VolumeIdentity, VolumeInfo, VolumeUuid,
 };
 use atlas_fs_core::io::block::{BlockSource, MemSource, check_range};
 use atlas_iso9660::days_from_civil;
+
+mod health;
 
 // Seed inputs for the fuzz targets; `volumes()` is shared with Disk Atlas, which adds the probe heads.
 #[cfg(any(test, feature = "test-util"))]
@@ -1038,6 +1040,22 @@ pub struct Udf {
     inner: Arc<Inner>,
     root: Loc,
     info: VolumeInfo,
+    /// What the descriptors said about writing, read at mount.
+    health: VolumeHealth,
+    /// The volume set identifier and the logical volume identifier, as stored (128 bytes each).
+    names: [Vec<u8>; 2],
+    /// What the integrity descriptor said at mount, for the change marker.
+    mark: Option<Mark>,
+}
+
+/// What the volume's change marker is made of: the integrity descriptor's recording time, the
+/// next unique ID and the counts of files and folders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mark {
+    pub(crate) time: [u8; 12],
+    pub(crate) unique: u64,
+    pub(crate) files: u32,
+    pub(crate) folders: u32,
 }
 
 const _: () = {
@@ -1099,6 +1117,8 @@ struct Vds {
     /// The logical volume descriptor and its sequence number.
     lvd: Option<(u32, Vec<u8>)>,
     label: Option<String>,
+    /// The volume set identifier of the primary volume descriptor, as stored (128 bytes).
+    set_id: Option<Vec<u8>>,
     /// The partition descriptors as read: (sequence, bytes).
     raw_parts: Vec<(u32, Vec<u8>)>,
 }
@@ -1133,6 +1153,7 @@ fn read_vds(source: &dyn BlockSource, ss: u64, extent: (u32, u32)) -> Vds {
             TAG_PVD => {
                 if vds.label.is_none() {
                     vds.label = Some(dstring(buf.get(24..56).unwrap_or(&[])));
+                    vds.set_id = buf.get(72..200).map(<[u8]>::to_vec);
                 }
             }
             TAG_PD => {
@@ -1693,15 +1714,79 @@ fn mount_with(source: Arc<dyn BlockSource>, last_recorded: Option<u64>) -> Resul
         _ => None,
     });
     info.local_times = false;
-    let facts = Facts {
-        ss,
-        lvd,
-        pds: vds.raw_parts.into_iter().map(|(_, pd)| pd).collect(),
+    let pds: Vec<Vec<u8>> = vds.raw_parts.into_iter().map(|(_, pd)| pd).collect();
+    // A descriptor that cannot be read does not stop the volume being read: it is damaged.
+    let lvid = write::Lvid::peek(&*source, &lvd, ss).unwrap_or(write::LvidState::Damaged);
+    let virtual_volume = raw.iter().any(|m| matches!(m, RawMap::Virtual { .. }));
+    let health = health::health(
+        health::descriptor_refusal(&lvd, &pds, &raw),
+        &lvid,
+        virtual_volume,
+    );
+    let mark = match &lvid {
+        write::LvidState::Found(found) => Some(found.mark()),
+        _ => None,
     };
-    Ok((Udf { inner, root, info }, facts))
+    let names = [
+        vds.set_id.unwrap_or_default(),
+        lvd.get(84..212).unwrap_or(&[]).to_vec(),
+    ];
+    let facts = Facts { ss, lvd, pds };
+    Ok((
+        Udf {
+            inner,
+            root,
+            info,
+            health,
+            names,
+            mark,
+        },
+        facts,
+    ))
 }
 
 impl Udf {
+    /// The volume's identity with `mark` as its change marker (the write mount's own, live): `id`
+    /// from the volume set identifier, the logical volume identifier and the block size, which
+    /// last as long as the volume; `change` from the integrity descriptor's recording time, next
+    /// unique ID and counts (and, on a write-once disc, the virtual allocation table's length).
+    /// Best effort: a writer that changes the disc without recording that in its integrity
+    /// descriptor is not seen. `None` for a volume with no readable integrity descriptor.
+    pub(crate) fn identity_with(&self, mark: Option<Mark>) -> Option<VolumeIdentity> {
+        let mark = mark?;
+        let mut id = health::Mix::new();
+        for name in &self.names {
+            id.write(name);
+        }
+        id.write(&self.inner.bs.to_le_bytes());
+        let mut change = health::Mix::new();
+        change.write(&mark.time);
+        change.write(&mark.unique.to_le_bytes());
+        change.write(&mark.files.to_le_bytes());
+        change.write(&mark.folders.to_le_bytes());
+        for map in &self.inner.maps {
+            if let PartMap::Virtual { vat, .. } = map {
+                change.write(&u64::try_from(vat.table.len()).unwrap_or(0).to_le_bytes());
+            }
+        }
+        Some(VolumeIdentity {
+            id: id.finish(),
+            change: change.finish(),
+        })
+    }
+
+    /// The volume set identifier's first 16 characters when they are hexadecimal digits, as UDF
+    /// asks (they are where Linux's `blkid` takes the UUID from), as a 64-bit number.
+    fn set_serial(&self) -> Option<u64> {
+        let text = dstring(self.names.first()?);
+        let digits = text.get(..16)?;
+        digits
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then(|| u64::from_str_radix(digits, 16).ok())
+            .flatten()
+    }
+
     fn entry(&self, node: NodeId) -> Result<Entry> {
         let loc = Loc::from_node(node).ok_or_else(|| not_found(node))?;
         self.inner.entry(loc)
@@ -1845,6 +1930,26 @@ impl DirStream for UdfDir {
 impl FileSystem for Udf {
     fn info(&self) -> VolumeInfo {
         self.info.clone()
+    }
+
+    fn identity(&self) -> Option<VolumeIdentity> {
+        self.identity_with(self.mark)
+    }
+
+    fn volume_uuid(&self) -> Option<VolumeUuid> {
+        self.set_serial().map(VolumeUuid::Serial64)
+    }
+
+    fn link_count(&self, node: NodeId) -> Result<Option<u32>> {
+        Ok(Some(u32::from(self.entry(node)?.links)))
+    }
+
+    fn health(&self) -> VolumeHealth {
+        self.health.clone()
+    }
+
+    fn capabilities(&self) -> Option<&'static atlas_fs_core::capability::Capabilities> {
+        CAPABILITIES.first()
     }
 
     fn root(&self) -> NodeId {

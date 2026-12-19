@@ -14,7 +14,7 @@ use super::mount_writable;
 /// A packed test volume: `mkudffs` 1.02 and 2.01 with 512 and 2048 byte
 /// blocks, and a Windows 2.50 volume with a metadata partition (see
 /// `fixtures/README.md`).
-fn fixture(name: &str) -> Vec<u8> {
+pub(super) fn fixture(name: &str) -> Vec<u8> {
     let path = format!("{}/fixtures/{name}.zst", env!("CARGO_MANIFEST_DIR"));
     let packed = std::fs::read(path).unwrap();
     zstd::decode_all(packed.as_slice()).unwrap()
@@ -52,7 +52,7 @@ fn the_scan_agrees_with_real_volumes() {
 
 /// Leaves the volume open, as a cut in the middle of an operation does, with
 /// a leaked block and a link count one too high.
-fn leave_damaged(name: &str, stamp: bool) -> (Arc<MemTarget>, u32) {
+pub(super) fn leave_damaged(name: &str, stamp: bool) -> (Arc<MemTarget>, u32) {
     let bytes = fixture(name);
     let target = Arc::new(MemTarget::new(bytes));
     let volume = mount_writable(target.clone()).unwrap();
@@ -133,7 +133,7 @@ fn a_volume_left_open_by_another_system_is_refused() {
 
 /// `write_check` and a write both refuse with `ReadOnly` (the state forbids
 /// writing, the format does not), and the volume keeps every byte.
-fn refused(target: &Arc<MemTarget>, name: &str, why: &str) {
+pub(super) fn refused(target: &Arc<MemTarget>, name: &str, why: &str) {
     let before = target.snapshot();
     let volume = mount_writable(target.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
     let asked = volume.write_check().map(|_| ());
