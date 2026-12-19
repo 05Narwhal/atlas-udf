@@ -1958,6 +1958,8 @@ pub use write::{
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_compat;
+#[cfg(test)]
 mod tests_disc;
 
 mod capabilities;

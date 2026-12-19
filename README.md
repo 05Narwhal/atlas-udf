@@ -13,6 +13,12 @@ UDF (ECMA-167, OSTA UDF 1.02 to 2.60) is the filesystem of DVD-Video, Blu-ray an
 - **File entries and extended file entries**, short and long allocation descriptors, data embedded in the entry, and sparse files.
 - Symbolic links, Unicode (dstring) names and timestamps.
 
+## What it has been tried on
+
+- **Read:** volumes formatted by Windows (UDF 1.02 to 2.50) and by `mkudffs`, discs mastered by Windows' IMAPI2 (1.02 to 2.50, plain and ISO 9660 bridge) and by `genisoimage -udf` (plain and bridge; with `-J` it stores names cut at 64 characters, and they read as the Linux kernel reads them), symbolic links and sparse files written by the Linux kernel. No disc written by macOS has been tried.
+- **Write:** in place on UDF 1.02 and 2.01 (`mkudffs`) and 1.02 to 2.50 (Windows format), on CD-RW and DVD-RW sparable volumes, and appending to VAT volumes (1.50 to 2.60). 2.60 is accepted in place but no rewritable 2.60 volume has been made to try it.
+- **Real discs and burners** have not been tried.
+
 ## Quick start
 
 ```rust,no_run
@@ -43,7 +49,7 @@ Uses `atlas-iso9660` for its date arithmetic and `atlas-fs-core` for the shared 
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Writing is explicit.** The reader never writes. The writer (`mount_writable`) changes rewritable and sparable (CD-RW) volumes in place; `mount_append` plans an append to a write-once (VAT, UDF 1.50 and 2.00+ forms) volume as a stream of sectors, written only when the caller writes the plan. On a write-once volume a change list may create, overwrite, rename, move and remove: each is an append (a file's entry is written again under the same virtual block; a removed name is dropped from its rewritten folder), and the new VAT is the commit. `new_volume` lays out a new volume for a blank CD-R, DVD-R or BD-R (the `mkudffs` layout, the first VAT on the last sector of a write unit) and `AppendPlan::then` joins it to the first change list, so a first burn is one stream from sector 0; a cut before the first VAT opens as an unfinished disc (`is_unfinished_disc`), not as damage. `set_write_unit` pads every plan so it ends on the medium's write unit. Not yet: other UDF revisions for new volumes (one per medium, the `mkudffs` default).
+- **Writing is explicit.** The reader never writes. A volume another system left open, or one that is damaged or not consistent, is refused for writing (`Error::ReadOnly`), and nothing is written to it. The writer (`mount_writable`) changes rewritable and sparable (CD-RW) volumes in place; `mount_append` plans an append to a write-once (VAT, UDF 1.50 and 2.00+ forms) volume as a stream of sectors, written only when the caller writes the plan. On a write-once volume a change list may create, overwrite, rename, move and remove: each is an append (a file's entry is written again under the same virtual block; a removed name is dropped from its rewritten folder), and the new VAT is the commit. `new_volume` lays out a new volume for a blank CD-R, DVD-R or BD-R (the `mkudffs` layout, the first VAT on the last sector of a write unit) and `AppendPlan::then` joins it to the first change list, so a first burn is one stream from sector 0; a cut before the first VAT opens as an unfinished disc (`is_unfinished_disc`), not as damage. `set_write_unit` pads every plan so it ends on the medium's write unit. Not yet: other UDF revisions for new volumes (one per medium, the `mkudffs` default).
 - **Fuzzed.** A `cargo-fuzz` target in `fuzz/` runs the parser on arbitrary bytes.
 
 ## Feature flags
@@ -105,25 +111,25 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 
 | Feature | Read | Write |
 |---|---|---|
-| Browse | generated images (`release:UDF (in place)`) | - |
-| Read data | generated images (`release:UDF (in place)`) | - |
-| Sparse files | implemented | - |
-| Symbolic links | implemented | - |
-| Write-once media (VAT) | generated images (`release:UDF VAT and sparable`) | - |
-| Sparable media | generated images (`release:UDF VAT and sparable`): CD-RW and DVD-RW | - |
+| Browse | real images (`release:UDF (in place)`, `test:discs_other_tools_wrote`): volumes Windows formatted (1.02 to 2.50) and mkudffs made, discs mastered by Windows' IMAPI2 (1.02 to 2.50, plain and ISO bridge) and by genisoimage -udf; no disc macOS wrote has been tried | - |
+| Read data | real images (`release:UDF (in place)`, `test:discs_other_tools_wrote`) | - |
+| Sparse files | real images (`test:links_and_holes_the_kernel_wrote`) | - |
+| Symbolic links | real images (`test:links_and_holes_the_kernel_wrote`) | - |
+| Write-once media (VAT) | real images (`release:UDF VAT and sparable`): UDF 1.50 to 2.60 | - |
+| Sparable media | real images (`release:UDF VAT and sparable`): CD-RW and DVD-RW | - |
 | Journal | n/a | n/a |
 | Compression | n/a | n/a |
-| Create | - | generated images (`release:UDF (in place)`): kernel mount, udfinfo and Windows chkdsk |
+| Create | - | real images (`release:UDF (in place)`): kernel mount, udfinfo and Windows chkdsk; rewritable media and images, written in place on UDF 1.02 and 2.01 (mkudffs) and 1.02 to 2.50 (Windows format, 2.50 with its metadata partition), and CD-RW and DVD-RW sparable volumes; 2.60 is accepted but no rewritable 2.60 volume has been made to try it; the mount for writing refuses, writing nothing: a write-protected volume (mastered discs), a write-once or read-only partition, ICB strategy 4096, a revision above 2.60, and a volume another system left open, damaged or not consistent |
 | Rename and move | - | partial (`release:UDF (in place)`): a power cut during a rename or move can leave the file under both names |
-| Remove | - | generated images (`release:UDF (in place)`) |
-| Overwrite | - | generated images (`release:UDF (in place)`) |
-| Append to write-once media | - | generated images (`release:UDF VAT and sparable`): on an emulated drive; a real burner is a hand-check |
-| Check | - | generated images (`release:UDF (in place)`) |
+| Remove | - | real images (`release:UDF (in place)`) |
+| Overwrite | - | real images (`release:UDF (in place)`) |
+| Append to write-once media | - | real images (`release:UDF VAT and sparable`): VAT forms 1.50 and 2.00+; new volumes are UDF 2.01 on CD-R and DVD-R and 2.50 on BD-R; on an emulated drive, a real burner is a hand-check |
+| Check | - | real images (`release:UDF (in place)`) |
 | Crash safety | - | partial (`release:UDF (in place)`, `release:UDF VAT and sparable`): replay is the documented first write; see the rename caveat |
 | Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
-| Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
+| Repair inside a write | - | not supported: nothing is repaired: a damaged or inconsistent volume is refused for writing until the disk check of the system that wrote it has run; only a volume Disk Atlas itself left open is replayed |
 
 Limits and unsupported features:
 
-- In-place writing is for rewritable media and images; write-once volumes, strategy 4096 and a volume another system left open are read-only for it.
+- In-place writing is for rewritable media and images; mastered (write-protected) discs, write-once volumes, strategy 4096, a revision above 2.60 and a volume that is damaged or that another system left open are read-only for it.
 <!-- /capabilities:udf -->
