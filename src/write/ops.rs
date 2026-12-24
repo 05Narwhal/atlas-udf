@@ -1823,8 +1823,19 @@ impl UdfWrite {
     fn rename_body(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
         let loc =
             Loc::from_node(node).ok_or_else(|| Error::unsupported("a node of another volume"))?;
-        self.do_check_name(new_parent, name)?;
+        Self::valid_name(name)?;
         let to = self.folder_loc(new_parent)?;
+        // A name another item holds is refused; the item's own under another
+        // case is not (the lookup ignores case, so it finds the item itself).
+        let want = fold_name(name);
+        let mut walker = self.fs.folder(to.node())?;
+        while let Some(fid) = walker.next_fid()? {
+            if fid.loc != loc && fold_name(&fid.name) == want {
+                return Err(Error::AlreadyExists {
+                    name: name.to_owned(),
+                });
+            }
+        }
         let mut guard = self.state();
         let state = &mut *guard;
         self.begin(state)?;

@@ -422,6 +422,32 @@ fn a_refused_operation_leaves_the_volume_usable() {
     assert!(volume.check().unwrap().is_clean());
 }
 
+/// A change of case is a rename of the item itself, not a clash with it.
+#[test]
+fn a_change_of_case_renames_on_every_volume() {
+    use atlas_fs_core::fs::{FileSystem, FileSystemWrite};
+    for image in ALL {
+        let target = Arc::new(MemTarget::new(fixture(image)));
+        let volume = mount_writable(target.clone()).unwrap();
+        let w = volume.writer().unwrap();
+        let folder = w
+            .create_dir(volume.root(), "notes", &Default::default())
+            .unwrap();
+        w.create_dir(volume.root(), "other", &Default::default())
+            .unwrap();
+        w.rename(folder, volume.root(), "Notes").unwrap();
+        assert!(
+            w.rename(folder, volume.root(), "OTHER").is_err(),
+            "{image}: another item's name"
+        );
+        let again = mount_writable(Arc::new(MemTarget::new(target.snapshot()))).unwrap();
+        let names = ops::top_names(&again).unwrap();
+        assert!(names.iter().any(|n| n == "Notes"), "{image}: {names:?}");
+        assert!(!names.iter().any(|n| n == "notes"), "{image}: {names:?}");
+        assert!(again.check().unwrap().is_clean(), "{image}");
+    }
+}
+
 /// Renames and moves of what Disk Atlas made and of what it did not, on every
 /// volume: names, folders (with their `..` and the link counts), and a
 /// refused move into itself.
