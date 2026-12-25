@@ -29,15 +29,18 @@ use std::sync::Arc;
 use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem};
 use atlas_fs_core::io::file::FileSource;
 
-let source = Arc::new(FileSource::open(Path::new("volume.img"))?);
-let volume = atlas_udf::mount(source)?;
-println!("{}", volume.info().name);
+fn list(image: &Path) -> atlas_fs_core::error::Result<()> {
+    let source = Arc::new(FileSource::open(image)?);
+    let volume = atlas_udf::mount(source)?;
+    println!("{}", volume.info().name);
 
-let mut stream = volume.read_dir(volume.root())?;
-let mut batch = DirBatch::new();
-while stream.next_batch(&mut batch, 256)? == DirProgress::More {}
-for entry in batch.iter() {
-    println!("{}", entry.name);
+    let mut stream = volume.read_dir(volume.root())?;
+    let mut batch = DirBatch::new();
+    while stream.next_batch(&mut batch, 256)? == DirProgress::More {}
+    for entry in batch.iter() {
+        println!("{}", entry.name);
+    }
+    Ok(())
 }
 ```
 
