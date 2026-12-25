@@ -30,13 +30,22 @@ const MAX_CHUNK_SECTORS: u32 = 1 << 16;
 pub enum PlanItem {
     /// Bytes to write: descriptors, folder data, padding. A whole number of
     /// sectors.
-    Bytes { sector: u64, data: Vec<u8> },
+    Bytes {
+        /// The first sector of the run.
+        sector: u64,
+        /// The bytes to write.
+        data: Vec<u8>,
+    },
     /// A range of a source (file data), read once. The last sector is padded
     /// with zeros.
     Source {
+        /// The first sector of the run.
         sector: u64,
+        /// Where the bytes come from.
         source: Arc<dyn BlockSource>,
+        /// The first byte to take from the source.
         offset: u64,
+        /// How many bytes to take.
         len: u64,
     },
 }
@@ -55,6 +64,7 @@ pub struct Chunk<'a> {
 /// What to write to a disc to make a change list real.
 #[derive(Clone)]
 pub struct AppendPlan {
+    /// Bytes in one sector of the disc.
     pub sector_size: u32,
     /// The disc's next writable address the plan was built for.
     pub first_sector: u64,

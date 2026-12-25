@@ -771,7 +771,7 @@ impl UdfAppend {
     /// `new_parent`. The record moves with its target and unique ID; a moved
     /// folder's `..` record and both parents' link counts follow. Refused:
     /// a name that exists, a folder into itself or below itself, a file with
-    /// several names (remove one of them instead; Julian, e1211150435dc1).
+    /// several names (remove one of them instead).
     ///
     /// A refusal leaves the change list as it was.
     pub fn rename(

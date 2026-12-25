@@ -3,7 +3,12 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! UDF (ECMA-167, OSTA UDF 1.02 to 2.60), read-only.
+//! A UDF (ECMA-167, OSTA UDF 1.02 to 2.60) reader and writer for DVDs,
+//! Blu-ray discs and disc images.
+//!
+//! [`mount`] reads a volume. [`mount_writable`] changes one on rewritable
+//! media, [`mount_append`] appends to a write-once disc and [`new_volume`]
+//! formats a blank one. The guide below covers each topic.
 //!
 //! The path from the start: the anchor volume descriptor pointer (sector 256,
 //! or near the end of the volume) names the volume descriptor sequence; its
@@ -45,7 +50,7 @@
 //! # Ok(())
 //! # }
 //! ```
-
+#![doc = include_str!("../docs/guide.md")]
 #![forbid(unsafe_code)]
 // On-disk bytes are hostile. These lints make the usual ways of trusting
 // them (unchecked indexing, arithmetic and casts, panicking shortcuts) fail

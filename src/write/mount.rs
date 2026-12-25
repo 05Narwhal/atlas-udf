@@ -729,8 +729,8 @@ impl UdfWrite {
     }
 
     /// Whether writing this volume will first repair it (it was left open by
-    /// Disk Atlas), or why it cannot be written. Writes nothing: the app asks
-    /// before the person confirms.
+    /// Disk Atlas), or why it cannot be written. Writes nothing, so a caller
+    /// can ask before a person confirms a change.
     pub fn write_check(&self) -> Result<bool> {
         let state = self.state();
         self.vet(&state).map(|v| v.repair)

@@ -102,6 +102,7 @@ impl BlankMedia {
 /// What to lay out.
 #[derive(Clone, Debug)]
 pub struct NewVolume {
+    /// The kind of blank disc.
     pub media: BlankMedia,
     /// The volume's name: the label of the logical volume, the file set and
     /// the VAT (at most 30 characters are kept for the 32-byte fields).
