@@ -37,12 +37,12 @@ const UDF_WRITE: &[Cell] = &[
     Cell::new(F::Overwrite, L::RealImages).proof("release:UDF (in place)"),
     Cell::new(F::Other("Append to write-once media"), L::GeneratedImages)
         .proof("release:UDF VAT and sparable")
-        .note("VAT forms 1.50 and 2.00+; new volumes are UDF 2.01 on CD-R and DVD-R and 2.50 on BD-R; on an emulated drive, a real burner is a hand-check"),
+        .note("VAT forms 1.50 and 2.00+; new volumes are UDF 2.01 on CD-R and DVD-R and 2.50 on BD-R; on an emulated drive; no real burner has been tried"),
     Cell::new(F::Check, L::RealImages).proof("release:UDF (in place)"),
     Cell::new(F::CrashSafety, L::RealImages)
         .proof("release:UDF (in place); release:UDF VAT and sparable")
         .note("a volume Disk Atlas left open is replayed by the next write; until then a read shows what the cut left"),
-    Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
+    Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (done by Disk Atlas, not by this crate); a difference stops the job and names the file; on by default except NTFS on Windows"),
     Cell::new(F::RepairInWrite, L::NotSupported).note("nothing is repaired: a damaged or inconsistent volume is refused for writing until the disk check of the system that wrote it has run; only a volume Disk Atlas itself left open is replayed"),
 ];
 

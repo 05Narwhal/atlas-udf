@@ -127,10 +127,10 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Rename and move | - | real images (`release:UDF (in place)`, `test:a_cut_file_rename_loses_one_name_and_never_the_file`): a power cut during a rename or move can leave both names until the next write, whose replay keeps one |
 | Remove | - | real images (`release:UDF (in place)`) |
 | Overwrite | - | real images (`release:UDF (in place)`) |
-| Append to write-once media | - | generated images (`release:UDF VAT and sparable`): VAT forms 1.50 and 2.00+; new volumes are UDF 2.01 on CD-R and DVD-R and 2.50 on BD-R; on an emulated drive, a real burner is a hand-check |
+| Append to write-once media | - | generated images (`release:UDF VAT and sparable`): VAT forms 1.50 and 2.00+; new volumes are UDF 2.01 on CD-R and DVD-R and 2.50 on BD-R; on an emulated drive; no real burner has been tried |
 | Check | - | real images (`release:UDF (in place)`) |
 | Crash safety | - | real images (`release:UDF (in place)`, `release:UDF VAT and sparable`): a volume Disk Atlas left open is replayed by the next write; until then a read shows what the cut left |
-| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
+| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (done by Disk Atlas, not by this crate); a difference stops the job and names the file; on by default except NTFS on Windows |
 | Repair inside a write | - | not supported: nothing is repaired: a damaged or inconsistent volume is refused for writing until the disk check of the system that wrote it has run; only a volume Disk Atlas itself left open is replayed |
 
 Limits and unsupported features:
